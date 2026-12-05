@@ -1,0 +1,42 @@
+{
+  "balance": 5.3,
+  "locked_vault": 0.0,
+  "target_lock": 0.0,
+  "night_mode": false,
+  "paused": true,
+  "win_rate": 84.5,
+  "history": [
+    {
+      "Date/Time": "05 Dec, 04:30 AM",
+      "Market": "London Heathrow Max Temp",
+      "Signal": "BUY YES (84%)",
+      "Stake ($)": 1.5,
+      "PnL ($)": 0.0,
+      "Status": "Active"
+    },
+    {
+      "Date/Time": "05 Dec, 03:15 AM",
+      "Market": "NYC LaGuardia Max Temp",
+      "Signal": "BUY YES (81%)",
+      "Stake ($)": 1.25,
+      "PnL ($)": 0.85,
+      "Status": "Won"
+    },
+    {
+      "Date/Time": "04 Dec, 11:20 PM",
+      "Market": "Chicago O'Hare Snow",
+      "Signal": "BUY NO (83%)",
+      "Stake ($)": 1.0,
+      "PnL ($)": 0.65,
+      "Status": "Won"
+    },
+    {
+      "Date/Time": "04 Dec, 08:45 PM",
+      "Market": "Tokyo Haneda Rain",
+      "Signal": "BUY YES (80%)",
+      "Stake ($)": 0.8,
+      "PnL ($)": -0.8,
+      "Status": "Lost"
+    }
+  ]
+}
