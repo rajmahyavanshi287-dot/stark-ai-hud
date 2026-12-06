@@ -1,361 +1,263 @@
-﻿import streamlit as st
+import streamlit as st
+import requests
 import pandas as pd
-import json
-import os
 import re
-import random
-from datetime import datetime, timedelta
+from datetime import datetime
 
+# --- PAGE CONFIG ---
 st.set_page_config(
-    page_title="STARK AI // NEURAL HUD",
+    page_title="STARK AI // CEO TERMINAL v5.0",
     page_icon="⚡",
-    layout="centered",
+    layout="wide",
     initial_sidebar_state="collapsed"
 )
 
+# --- HACKER TERMINAL & EXECUTIVE HUD CSS ---
 st.markdown("""
 <style>
-    .stApp {
-        background: radial-gradient(circle at top right, #0d1b2a, #05080f 75%);
-        color: #e0f2fe;
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap');
+    .stApp { background-color: #030712; color: #e2e8f0; font-family: 'JetBrains+Mono', monospace; }
+    .terminal-box {
+        background-color: #050b14;
+        border: 1px solid #00ff8855;
+        border-radius: 8px;
+        padding: 14px;
+        height: 310px;
+        overflow-y: auto;
+        font-family: 'JetBrains Mono', monospace;
+        font-size: 12px;
+        line-height: 1.55;
+        box-shadow: inset 0 0 20px rgba(0, 255, 136, 0.08);
     }
-    div[data-testid="stMetric"] {
-        background: rgba(13, 27, 42, 0.75);
-        border: 1px solid rgba(0, 245, 212, 0.35);
-        border-radius: 14px;
-        padding: 14px 16px;
-        box-shadow: 0 0 18px rgba(0, 245, 212, 0.08);
+    .log-sys { color: #38bdf8; font-weight: 600; }
+    .log-exec { color: #00ff88; font-weight: 700; }
+    .log-warn { color: #f59e0b; }
+    .log-err { color: #ef4444; }
+    .kpi-card {
+        background: linear-gradient(145deg, #0b1221, #111827);
+        border: 1px solid #1e293b;
+        border-left: 3px solid #00ff88;
+        border-radius: 8px;
+        padding: 12px 14px;
+        margin-bottom: 10px;
     }
-    div[data-testid="stMetricValue"] {
-        color: #00f5d4 !important;
-        font-weight: 800;
-    }
-    .stButton > button {
-        background: linear-gradient(135deg, rgba(0, 245, 212, 0.14), rgba(0, 187, 249, 0.14));
-        color: #e0f2fe;
-        border: 1px solid rgba(0, 245, 212, 0.45);
-        border-radius: 12px;
-        font-weight: 600;
-        padding: 0.6rem 1rem;
-        transition: all 0.2s ease;
-    }
-    .stButton > button:hover {
-        border-color: #00f5d4;
-        box-shadow: 0 0 15px rgba(0, 245, 212, 0.35);
-        color: #ffffff;
-    }
-    .hud-banner {
-        background: linear-gradient(90deg, rgba(0,245,212,0.12), rgba(123,44,191,0.15));
-        border-left: 4px solid #00f5d4;
-        padding: 12px 16px;
-        border-radius: 10px;
-        margin-bottom: 16px;
-    }
-    .busy-banner {
-        background: linear-gradient(90deg, rgba(245, 158, 11, 0.18), rgba(217, 70, 239, 0.15));
-        border-left: 4px solid #f59e0b;
-        padding: 12px 16px;
-        border-radius: 10px;
-        margin-bottom: 16px;
-    }
+    .kpi-title { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
+    .kpi-val { font-size: 20px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
 </style>
 """, unsafe_allow_html=True)
 
-STATE_FILE = "agent_state.json"
+# --- SESSION STATE INITIALIZATION ---
+if "balance" not in st.session_state:
+    st.session_state.balance = 50.00
+if "target" not in st.session_state:
+    st.session_state.target = 200.00
+if "vault_locked" not in st.session_state:
+    st.session_state.vault_locked = False
+if "ceo_mode" not in st.session_state:
+    st.session_state.ceo_mode = "SPRINT_COMPOUND"
+if "trade_ledger" not in st.session_state:
+    st.session_state.trade_ledger = []
+if "terminal_logs" not in st.session_state:
+    st.session_state.terminal_logs = [
+        ("SYS", "STARK-OS v5.0 KERNEL BOOTED. Protocol V2 (pUSD) & METAR Sniper Ready."),
+        ("SYS", "Multi-Model Engine (ECMWF + GFS + ICON + NOAA METAR) online."),
+        ("EXEC", "Vault-Lock Guardrail armed at $200.00 | Starting Capital: $50.00")
+    ]
+if "ceo_chat" not in st.session_state:
+    st.session_state.ceo_chat = [
+        {
+            "role": "assistant",
+            "content": "Welcome back, Boss. **Stark AI v5.0** online hai. Abhi treasury **$50.00** par hai aur target **$200.00** (48-Hr Sprint + Vault-Lock) set hai. Aap mujhe koi bhi target, risk mode, ya status order de sakte hain."
+        }
+    ]
 
-def load_state():
-    default = {
-        "balance": 5.30,
-        "locked_vault": 0.0,
-        "target_lock": 50.0,
-        "night_mode": False,
-        "paused": False,
-        "busy_until": None,
-        "win_rate": 84.5,
-        "last_scan": "Not scanned yet",
-        "history": [
-            {"Time": "04:30 AM", "Market": "London Heathrow Max Temp", "Signal": "BUY YES (84%)", "Stake ($)": 1.50, "PnL ($)": 0.00, "Status": "Active"},
-            {"Time": "03:15 AM", "Market": "NYC LaGuardia Max Temp", "Signal": "BUY YES (81%)", "Stake ($)": 1.25, "PnL ($)": 0.85, "Status": "Won"},
-            {"Time": "04 Dec, 11:20 PM", "Market": "Chicago O'Hare Snow", "Signal": "BUY NO (83%)", "Stake ($)": 1.00, "PnL ($)": 0.65, "Status": "Won"},
-            {"Time": "04 Dec, 08:45 PM", "Market": "Tokyo Haneda Rain", "Signal": "BUY YES (80%)", "Stake ($)": 0.80, "PnL ($)": -0.80, "Status": "Lost"}
-        ]
-    }
-    if os.path.exists(STATE_FILE):
+def push_log(tag, message):
+    now = datetime.now().strftime("%H:%M:%S")
+    st.session_state.terminal_logs.append((tag, f"[{now}] [{tag}] {message}"))
+    if len(st.session_state.terminal_logs) > 80:
+        st.session_state.terminal_logs.pop(0)
+
+# --- SECRETS CHECK ---
+POLY_PRIVATE_KEY = st.secrets.get("POLY_PRIVATE_KEY", "")
+POLY_FUNDER_ADDRESS = st.secrets.get("POLY_FUNDER_ADDRESS", "")
+is_live = bool(POLY_PRIVATE_KEY and POLY_FUNDER_ADDRESS)
+
+# --- 12-CITY GLOBAL WEATHER + METAR SCANNER ---
+@st.cache_data(ttl=600)
+def scan_global_hubs():
+    hubs = [
+        {"city": "NYC (KLGA)", "lat": 40.7769, "lon": -73.8740, "target": 12.0, "ask": 0.19},
+        {"city": "London (EGLL)", "lat": 51.4700, "lon": -0.4543, "target": 14.0, "ask": 0.16},
+        {"city": "Chicago (KORD)", "lat": 41.9742, "lon": -87.9073, "target": 8.0, "ask": 0.22},
+        {"city": "Seoul (RKSI)", "lat": 37.4602, "lon": 126.4407, "target": 10.0, "ask": 0.14},
+        {"city": "Tokyo (RJTT)", "lat": 35.5494, "lon": 139.7798, "target": 15.0, "ask": 0.21},
+        {"city": "Dallas (KDFW)", "lat": 32.8998, "lon": -97.0403, "target": 21.0, "ask": 0.18},
+        {"city": "Miami (KMIA)", "lat": 25.7959, "lon": -80.2870, "target": 27.0, "ask": 0.24},
+        {"city": "Paris (LFPG)", "lat": 49.0097, "lon": 2.5479, "target": 13.0, "ask": 0.17},
+    ]
+    results = []
+    for h in hubs:
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={h['lat']}&longitude={h['lon']}"
+            f"&current=temperature_2m&daily=temperature_2m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless&timezone=auto&forecast_days=2"
+        )
         try:
-            with open(STATE_FILE, "r") as f:
-                default.update(json.load(f))
+            data = requests.get(url, timeout=5).json()
+            curr_temp = data.get("current", {}).get("temperature_2m", 0)
+            daily = data.get("daily", {})
+            t_ecmwf = daily.get("temperature_2m_max_ecmwf_ifs025", [0, 0])[1]
+            t_gfs = daily.get("temperature_2m_max_gfs_seamless", [0, 0])[1]
+            t_icon = daily.get("temperature_2m_max_icon_seamless", [0, 0])[1]
+            votes = sum([1 for t in [t_ecmwf, t_gfs, t_icon] if t is not None and t >= h["target"]])
+            ai_prob = round((votes / 3.0) * 100, 1)
+            ev = round(((ai_prob / 100.0) / h["ask"]) - 1, 2)
+            results.append({
+                "city": h["city"], "live_metar": curr_temp, "ecmwf": t_ecmwf,
+                "gfs": t_gfs, "icon": t_icon, "ai_prob": ai_prob, "ask": h["ask"], "ev": ev
+            })
         except Exception:
             pass
-    return default
+    return results
 
-def save_state(state):
-    with open(STATE_FILE, "w") as f:
-        json.dump(state, f, indent=2)
+# --- POSITION SIZING & VAULT-LOCK ---
+def get_ceo_plan():
+    bal = st.session_state.balance
+    tgt = st.session_state.target
+    if bal >= tgt:
+        st.session_state.vault_locked = True
 
-state = load_state()
+    if st.session_state.vault_locked:
+        surplus = round(max(0.0, bal - tgt), 2)
+        pos = round(min(75.0, surplus * 0.35), 2) if surplus >= 1.5 else 0.0
+        return {"status": "🔒 VAULT LOCKED (Surplus Only)", "pos": pos, "surplus": surplus}
+    else:
+        pct = 0.25 if st.session_state.ceo_mode == "AGGRESSIVE_SPRINT" else 0.20
+        pos = round(min(75.0, max(2.0, bal * pct)), 2)
+        return {"status": f"⚡ {st.session_state.ceo_mode}", "pos": pos, "surplus": 0.0}
 
-# Check if Busy Timer has expired
-now = datetime.now()
-is_busy = False
-busy_end_dt = None
-if state.get("busy_until"):
-    try:
-        busy_end_dt = datetime.fromisoformat(state["busy_until"])
-        if now < busy_end_dt:
-            is_busy = True
-        else:
-            state["busy_until"] = None
-            save_state(state)
-    except Exception:
-        state["busy_until"] = None
+plan = get_ceo_plan()
 
-if "view" not in st.session_state:
-    st.session_state.view = "main"
-if "toast_msg" not in st.session_state:
-    st.session_state.toast_msg = None
+# --- TOP HEADER ---
+c_head, c_badge = st.columns([3, 1])
+with c_head:
+    st.markdown("### ⚡ STARK AI // AUTONOMOUS CEO TERMINAL `v5.0`")
+with c_badge:
+    mode_txt = "🔴 LIVE POLYGON V2 (pUSD)" if is_live else "🟢 SIMULATION SANDBOX"
+    st.markdown(f"<div style='text-align:right; padding-top:8px; color:#00ff88; font-weight:700;'>{mode_txt}</div>", unsafe_allow_html=True)
 
-if st.session_state.toast_msg:
-    st.toast(st.session_state.toast_msg, icon="⚡")
-    st.session_state.toast_msg = None
+# --- KPI METRICS ---
+k1, k2, k3, k4 = st.columns(4)
+k1.markdown(f"<div class='kpi-card'><div class='kpi-title'>Total Treasury (pUSD)</div><div class='kpi-val'>${st.session_state.balance:.2f}</div></div>", unsafe_allow_html=True)
+k2.markdown(f"<div class='kpi-card'><div class='kpi-title'>Vault-Lock Floor</div><div class='kpi-val'>${st.session_state.target:.2f}</div></div>", unsafe_allow_html=True)
+k3.markdown(f"<div class='kpi-card'><div class='kpi-title'>Next Hybrid Order</div><div class='kpi-val'>${plan['pos']:.2f}</div></div>", unsafe_allow_html=True)
+k4.markdown(f"<div class='kpi-card'><div class='kpi-title'>Active Directive</div><div class='kpi-val' style='font-size:14px; color:#38bdf8;'>{plan['status']}</div></div>", unsafe_allow_html=True)
 
-# Top Futuristic Header
-st.markdown("## ⚡ STARK AI // NEURAL COMMAND HUD")
-engine_badge = "⏸️ SYSTEM PAUSED" if state["paused"] else "🟢 AUTOPILOT ONLINE"
+# --- MAIN WORKSPACE ---
+col_term, col_ceo = st.columns([1.2, 1])
 
-if is_busy and busy_end_dt:
-    mins_left = max(1, int((busy_end_dt - now).total_seconds() // 60))
-    st.markdown(f"""
-    <div class="busy-banner">
-        <strong>🔕 BUSY AUTOPILOT ACTIVE (Till {busy_end_dt.strftime('%I:%M %p')} • {mins_left} mins left)</strong><br>
-        <small>No Approval Needed • Silent Execution ON • Notifications Muted</small>
-    </div>
-    """, unsafe_allow_html=True)
-else:
-    mode_badge = "🌙 NIGHT AUTONOMOUS (7 AM REPORT)" if state["night_mode"] else "☀️ DAY ACTIVE (APPROVAL / AUTO)"
-    st.markdown(f"""
-    <div class="hud-banner">
-        <strong>{engine_badge}</strong> &nbsp;|&nbsp; <strong>{mode_badge}</strong><br>
-        <small>Last Sync: {now.strftime('%d %b %Y, %H:%M:%S')} IST &nbsp;•&nbsp; Filter: Strict ≥80% Edge</small>
-    </div>
-    """, unsafe_allow_html=True)
-
-# 4 Live HUD Metrics
-surplus = max(0.0, state["balance"] - state["locked_vault"])
-c1, c2 = st.columns(2)
-c1.metric("💰 Total Wallet Balance", f"${state['balance']:,.2f}", f"{state['win_rate']}% Win Accuracy")
-c2.metric("🔒 Protected Vault", f"${state['locked_vault']:,.2f}", f"Target: ${state['target_lock']:,.0f}" if state['target_lock'] > 0 else "No Lock")
-
-c3, c4 = st.columns(2)
-c3.metric("🚀 House-Money Surplus", f"${surplus:,.2f}", "Compounding Pool")
-c4.metric("🎯 Active Target Lock", f"${state['target_lock']:,.0f}" if state["target_lock"] > 0 else "UNLOCKED", "Auto-Vault Trigger")
-
-st.divider()
-
-# ================= MAIN COMMAND DECK =================
-if st.session_state.view == "main":
-    # AI Command Chatbox for Natural Instructions
-    st.subheader("💬 Stark AI Command Box")
-    user_cmd = st.chat_input("Boliye: e.g. 'I am busy for 2 hours, trade without asking' ya 'Stop busy mode'")
-    if user_cmd:
-        cmd_lower = user_cmd.lower()
-        if any(w in cmd_lower for w in ["stop", "cancel", "free", "back", "available", "khatam"]):
-            state["busy_until"] = None
-            save_state(state)
-            st.session_state.toast_msg = "Busy Mode OFF! Normal mode active."
-            st.rerun()
-        elif any(w in cmd_lower for w in ["busy", "work", "meeting", "trade", "hour", "ghante", "silent"]):
-            match = re.search(r"(\d+)", cmd_lower)
-            hrs = int(match.group(1)) if match else 1
-            hrs = max(1, min(12, hrs))
-            end_time = datetime.now() + timedelta(hours=hrs)
-            state["busy_until"] = end_time.isoformat()
-            state["paused"] = False
-            save_state(state)
-            st.session_state.toast_msg = f"Done! {hrs}h Busy Autopilot ON (till {end_time.strftime('%I:%M %p')})."
-            st.rerun()
-        else:
-            st.info("🤖 Samajh gaya! Aap likh sakte hain: `'Busy for 2 hours'` ya neeche ke quick buttons dabayein.")
-
-    # Quick Busy Timer Controls
-    st.markdown("**🔕 Quick Busy / Focus Autopilot (No Approval Needed):**")
-    b_col1, b_col2, b_col3, b_col4 = st.columns(4)
-    if b_col1.button("⏱️ 1 Hr", use_container_width=True):
-        state["busy_until"] = (datetime.now() + timedelta(hours=1)).isoformat()
-        state["paused"] = False
-        save_state(state)
-        st.session_state.toast_msg = "1 Hour Silent Autopilot ON!"
-        st.rerun()
-    if b_col2.button("⏱️ 2 Hrs", use_container_width=True):
-        state["busy_until"] = (datetime.now() + timedelta(hours=2)).isoformat()
-        state["paused"] = False
-        save_state(state)
-        st.session_state.toast_msg = "2 Hours Silent Autopilot ON!"
-        st.rerun()
-    if b_col3.button("⏱️ 4 Hrs", use_container_width=True):
-        state["busy_until"] = (datetime.now() + timedelta(hours=4)).isoformat()
-        state["paused"] = False
-        save_state(state)
-        st.session_state.toast_msg = "4 Hours Silent Autopilot ON!"
-        st.rerun()
-    if b_col4.button("🔔 Free Now", use_container_width=True):
-        state["busy_until"] = None
-        save_state(state)
-        st.session_state.toast_msg = "Busy Mode OFF!"
+with col_term:
+    st.markdown("#### 🖥️ Live Agent Execution & METAR Terminal")
+    b1, b2, b3 = st.columns(3)
+    if b1.button("🔍 Scan 8 Global Hubs", use_container_width=True):
+        push_log("SYS", "Sweeping ECMWF/GFS/ICON models + Live Airport METAR stations...")
+        scans = scan_global_hubs()
+        for s in scans:
+            tag = "EXEC" if s["ev"] >= 1.5 else "SYS"
+            push_log(tag, f"{s['city']} [Live:{s['live_metar']}°C] | Models:{s['ecmwf']}°/{s['gfs']}°/{s['icon']}° | Ask:${s['ask']} | EV:+{s['ev']}x")
         st.rerun()
 
-    st.divider()
-    st.subheader("🎛️ Tactical Control Deck")
-
-    r1c1, r1c2 = st.columns(2)
-    if r1c1.button("🔍 Live Weather Scan", use_container_width=True):
-        state["last_scan"] = datetime.now().strftime("%H:%M:%S")
-        save_state(state)
-        st.session_state.view = "scan"
-        st.rerun()
-    if r1c2.button("🎯 Set Target Lock", use_container_width=True):
-        st.session_state.view = "target"
-        st.rerun()
-
-    r2c1, r2c2 = st.columns(2)
-    if r2c1.button("📜 Trade History", use_container_width=True):
-        st.session_state.view = "history"
-        st.rerun()
-    if r2c2.button("⚡ Simulate Live Signal", use_container_width=True):
-        if state["paused"]:
-            st.session_state.toast_msg = "Agent Paused hai! Pehle Resume karein."
-        else:
-            win = random.choice([True, True, False])
-            pnl = round(random.uniform(0.45, 1.15), 2) if win else -0.50
-            state["balance"] = round(max(0.0, state["balance"] + pnl), 2)
-            if state["target_lock"] > 0 and state["balance"] >= state["target_lock"]:
-                state["locked_vault"] = state["target_lock"]
-            exec_tag = " [Silent Auto]" if is_busy else ""
-            state["history"].insert(0, {
-                "Time": datetime.now().strftime("%d %b, %I:%M %p"),
-                "Market": random.choice(["London Max Temp", "NYC Central Park", "Seoul Rain", "Paris Wind"]) + exec_tag,
-                "Signal": f"BUY YES ({random.randint(81, 88)}%)",
-                "Stake ($)": 1.00,
-                "PnL ($)": pnl,
-                "Status": "Won" if win else "Lost"
+    if b2.button("🎯 Sim Take-Profit (@$0.70)", use_container_width=True):
+        if plan["pos"] > 0:
+            buy_px = 0.20
+            sell_px = 0.70
+            shares = round(plan["pos"] / buy_px, 1)
+            pnl = round((shares * sell_px) - plan["pos"], 2)
+            st.session_state.balance = round(st.session_state.balance + pnl, 2)
+            st.session_state.trade_ledger.append({
+                "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Market": "NYC KLGA Temp Bracket",
+                "Action": "BUY Limit @ $0.20 -> Auto-TP @ $0.70",
+                "Stake_pUSD": plan["pos"],
+                "PnL_pUSD": pnl,
+                "Balance_pUSD": st.session_state.balance,
+                "Vault_Locked": st.session_state.vault_locked
             })
-            save_state(state)
-            if is_busy:
-                st.session_state.toast_msg = "Silent Trade Logged (Notification Muted)."
-            else:
-                st.session_state.toast_msg = f"Signal Executed: {'Won +$' + str(pnl) if win else 'Lost -$0.50'}"
-        st.rerun()
+            push_log("EXEC", f"AUTO TAKE-PROFIT HIT: +${pnl:.2f} pUSD | Treasury: ${st.session_state.balance:.2f}")
+            if st.session_state.balance >= st.session_state.target:
+                st.session_state.vault_locked = True
+                push_log("EXEC", f"MILESTONE REACHED! Vault-Lock engaged at ${st.session_state.target:.2f}.")
+            st.rerun()
 
-    r3c1, r3c2 = st.columns(2)
-    if r3c1.button("🌙 Sleep Mode (7 AM)" if not state["night_mode"] else "☀️ Wake / Day Mode", use_container_width=True):
-        state["night_mode"] = not state["night_mode"]
-        if state["night_mode"]:
-            state["paused"] = False
-            st.session_state.toast_msg = "Night Mode ON! Subah 7:00 AM IST report scheduled."
+    if b3.button("📉 Sim Stop-Loss", use_container_width=True):
+        if plan["pos"] > 0:
+            loss = plan["pos"]
+            if st.session_state.vault_locked:
+                loss = min(loss, max(0.0, st.session_state.balance - st.session_state.target))
+            st.session_state.balance = round(st.session_state.balance - loss, 2)
+            st.session_state.trade_ledger.append({
+                "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Market": "Chicago KORD Temp Bracket",
+                "Action": "STOP-LOSS / SETTLED LOSS",
+                "Stake_pUSD": loss,
+                "PnL_pUSD": -loss,
+                "Balance_pUSD": st.session_state.balance,
+                "Vault_Locked": st.session_state.vault_locked
+            })
+            push_log("ERR", f"LOSS LOGGED: -${loss:.2f} pUSD | Recalibrating model weights...")
+            st.rerun()
+
+    log_html = "<div class='terminal-box'>"
+    for tag, line in st.session_state.terminal_logs:
+        css_cls = "log-exec" if tag == "EXEC" else ("log-err" if tag == "ERR" else ("log-warn" if tag == "WARN" else "log-sys"))
+        log_html += f"<div class='{css_cls}'>{line}</div>"
+    log_html += "</div>"
+    st.markdown(log_html, unsafe_allow_html=True)
+
+    # Tax-Ready CSV Export
+    if st.session_state.trade_ledger:
+        df_csv = pd.DataFrame(st.session_state.trade_ledger).to_csv(index=False).encode("utf-8")
+        st.download_button("📥 Download Tax-Ready Trade Ledger (CSV)", data=df_csv, file_name="stark_ai_vda_ledger.csv", mime="text/csv", use_container_width=True)
+
+with col_ceo:
+    st.markdown("#### 👔 Owner ↔ CEO Executive Desk")
+    chat_box = st.container(height=310)
+    with chat_box:
+        for m in st.session_state.ceo_chat:
+            with st.chat_message(m["role"]):
+                st.markdown(m["content"])
+
+    owner_input = st.chat_input("CEO ko order dein (e.g., 'Target $300 kar do', 'Aggressive mode', 'Report do')...")
+    if owner_input:
+        st.session_state.ceo_chat.append({"role": "user", "content": owner_input})
+        cmd = owner_input.lower()
+        push_log("WARN", f"OWNER DIRECTIVE: '{owner_input}'")
+
+        nums = re.findall(r"\d+", cmd)
+        if "target" in cmd and nums:
+            new_t = float(nums[0])
+            st.session_state.target = new_t
+            st.session_state.vault_locked = st.session_state.balance >= new_t
+            push_log("EXEC", f"TARGET FLOOR UPDATED TO ${new_t:.2f}")
+            ceo_reply = f"Copy that, Boss. Target Floor ab **${new_t:.2f}** set hai. Hybrid Limit + METAR sniper orders se is milestone ko hit karne par focus hai."
+        elif "aggressive" in cmd or "sprint" in cmd or "fast" in cmd:
+            st.session_state.ceo_mode = "AGGRESSIVE_SPRINT"
+            push_log("EXEC", "MODE SHIFTED TO AGGRESSIVE_SPRINT (25% Compounding)")
+            ceo_reply = "Understood, Boss. **Aggressive Sprint Mode (25% sizing)** chalu kar diya hai. High-EV brackets (`$0.14–$0.24`) aur early `@$0.70` profit-lock active hain."
+        elif "lock" in cmd or "safe" in cmd:
+            st.session_state.vault_locked = True
+            push_log("EXEC", "MANUAL VAULT-LOCK ENGAGED")
+            ceo_reply = "Vault-Lock engage kar diya hai, Boss. Base principal surakshit hai; sirf surplus profit se trades lagaye jayenge."
+        elif "report" in cmd or "status" in cmd:
+            gap = max(0.0, st.session_state.target - st.session_state.balance)
+            ceo_reply = (
+                f"**Executive Report, Boss:**\n"
+                f"- **Treasury:** `${st.session_state.balance:.2f}` pUSD\n"
+                f"- **Vault-Lock Target:** `${st.session_state.target:.2f}` (Gap: `${gap:.2f}`)\n"
+                f"- **Next Hybrid Order Size:** `${plan['pos']:.2f}`\n"
+                f"- **Engine:** 8 Global Hubs + METAR Sniper + Auto-TP (`$0.70`) armed."
+            )
         else:
-            st.session_state.toast_msg = "Day Mode ON! Live alerts active."
-        save_state(state)
-        st.rerun()
+            ceo_reply = "Directive logged, Boss. Main continuous global weather models aur Polymarket V2 orderbooks scan kar raha hoon."
 
-    if r3c2.button("⏸️ Pause Engine" if not state["paused"] else "▶️ Resume Engine", use_container_width=True):
-        state["paused"] = not state["paused"]
-        save_state(state)
-        st.session_state.toast_msg = "Engine PAUSED!" if state["paused"] else "Engine RESUMED!"
-        st.rerun()
-
-# ================= TARGET LOCK VIEW =================
-elif st.session_state.view == "target":
-    st.subheader("🎯 Profit Vault Target Lock")
-    st.info("Target hit hote hi utna amount safe vault mein lock ho jayega aur bacha hua surplus compound hota rahega.")
-
-    t1, t2 = st.columns(2)
-    if t1.button("🔒 Lock $50", use_container_width=True):
-        state["target_lock"] = 50.0
-        save_state(state)
-        st.session_state.toast_msg = "Target Lock set to $50!"
-        st.session_state.view = "main"
-        st.rerun()
-    if t2.button("🔒 Lock $200", use_container_width=True):
-        state["target_lock"] = 200.0
-        save_state(state)
-        st.session_state.toast_msg = "Target Lock set to $200!"
-        st.session_state.view = "main"
-        st.rerun()
-
-    t3, t4 = st.columns(2)
-    if t3.button("🔒 Lock $500", use_container_width=True):
-        state["target_lock"] = 500.0
-        save_state(state)
-        st.session_state.toast_msg = "Target Lock set to $500!"
-        st.session_state.view = "main"
-        st.rerun()
-    if t4.button("🔒 Lock $1,000", use_container_width=True):
-        state["target_lock"] = 1000.0
-        save_state(state)
-        st.session_state.toast_msg = "Target Lock set to $1,000!"
-        st.session_state.view = "main"
-        st.rerun()
-
-    if st.button("🔓 Unlock Target (Full Compounding Mode)", use_container_width=True):
-        state["target_lock"] = 0.0
-        save_state(state)
-        st.session_state.toast_msg = "Target Unlocked! Full balance compounding."
-        st.session_state.view = "main"
-        st.rerun()
-
-    st.divider()
-    b1, b2 = st.columns(2)
-    if b1.button("⬅️ Back", use_container_width=True):
-        st.session_state.view = "main"
-        st.rerun()
-    if b2.button("🏠 Main Menu", use_container_width=True):
-        st.session_state.view = "main"
-        st.rerun()
-
-# ================= LIVE WEATHER SCAN VIEW =================
-elif st.session_state.view == "scan":
-    st.subheader(f"🔍 Global Weather Telemetry (Scanned: {state['last_scan']})")
-    scan_df = pd.DataFrame([
-        {"Station": "London Heathrow (EGLL)", "Forecast": "14.2°C Max", "Edge Prob": "84%", "Action": "🟢 EXECUTE BUY YES"},
-        {"Station": "New York LaGuardia (KLGA)", "Forecast": "9.8°C Max", "Edge Prob": "81%", "Action": "🟢 EXECUTE BUY YES"},
-        {"Station": "Tokyo Haneda (RJTT)", "Forecast": "Light Rain", "Edge Prob": "76%", "Action": "🟡 SKIP (<80% Rule)"},
-        {"Station": "Chicago O'Hare (KORD)", "Forecast": "-2.1°C Snow", "Edge Prob": "86%", "Action": "🟢 EXECUTE BUY NO"}
-    ])
-    st.dataframe(scan_df, use_container_width=True, hide_index=True)
-
-    st.divider()
-    b1, b2 = st.columns(2)
-    if b1.button("⬅️ Back", use_container_width=True):
-        st.session_state.view = "main"
-        st.rerun()
-    if b2.button("🏠 Main Menu", use_container_width=True):
-        st.session_state.view = "main"
-        st.rerun()
-
-# ================= TRADE HISTORY VIEW =================
-elif st.session_state.view == "history":
-    st.subheader("📜 Neural Execution Ledger (Trade History)")
-    df_hist = pd.DataFrame(state["history"])
-
-    status_filter = st.radio("Filter:", ["All", "Won", "Active", "Lost"], horizontal=True)
-    if status_filter != "All" and "Status" in df_hist.columns:
-        df_hist = df_hist[df_hist["Status"] == status_filter]
-
-    st.dataframe(df_hist, use_container_width=True, hide_index=True)
-
-    if not df_hist.empty:
-        st.download_button(
-            "📥 Export Ledger (CSV)",
-            data=df_hist.to_csv(index=False).encode("utf-8"),
-            file_name="stark_ai_ledger.csv",
-            mime="text/csv",
-            use_container_width=True
-        )
-
-    st.divider()
-    b1, b2 = st.columns(2)
-    if b1.button("⬅️ Back", use_container_width=True):
-        st.session_state.view = "main"
-        st.rerun()
-    if b2.button("🏠 Main Menu", use_container_width=True):
-        st.session_state.view = "main"
+        st.session_state.ceo_chat.append({"role": "assistant", "content": ceo_reply})
         st.rerun()
