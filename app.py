@@ -7,13 +7,13 @@ from datetime import datetime
 
 # --- PAGE CONFIG ---
 st.set_page_config(
-    page_title="STARK AI // NEURAL TRADING DESK v6.0",
+    page_title="STARK AI // NEURAL TRADING DESK v6.1",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# --- FUTURISTIC VEMBIT-STYLE DARK HUD CSS ---
+# --- FUTURISTIC DARK HUD CSS ---
 st.markdown("""
 <style>
     @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&display=swap');
@@ -22,10 +22,6 @@ st.markdown("""
         display: flex; justify-content: space-between; align-items: center;
         background: #111625; border: 1px solid #1e293b; border-radius: 10px;
         padding: 10px 18px; margin-bottom: 12px;
-    }
-    .panel-box {
-        background: #111625; border: 1px solid #1e293b; border-radius: 10px;
-        padding: 12px; height: 100%;
     }
     .panel-hdr {
         font-size: 11px; font-weight: 700; color: #94a3b8;
@@ -44,7 +40,6 @@ st.markdown("""
     .tag-scan { color: #38bdf8; font-weight: 700; }
     .tag-exec { color: #00ff88; font-weight: 700; }
     .tag-risk { color: #f59e0b; font-weight: 700; }
-    .tag-err  { color: #ef4444; font-weight: 700; }
     .stat-pill {
         background: #090d16; border: 1px solid #1e293b; border-radius: 8px;
         padding: 8px 10px; text-align: center;
@@ -66,7 +61,7 @@ if "ceo_mode" not in st.session_state:
 if "active_agent" not in st.session_state:
     st.session_state.active_agent = "SCAN"
 if "last_bubble" not in st.session_state:
-    st.session_state.last_bubble = "Scanning 8 airport stations + ECMWF/GFS..."
+    st.session_state.last_bubble = "Live streaming 8 airport METAR stations..."
 if "trade_ledger" not in st.session_state:
     st.session_state.trade_ledger = []
 if "desk_logs" not in st.session_state:
@@ -77,7 +72,7 @@ if "desk_logs" not in st.session_state:
     ]
 if "ceo_chat" not in st.session_state:
     st.session_state.ceo_chat = [
-        {"role": "assistant", "content": "Boss, **Neural Trading Desk v6.0** live hai. Saare 6 sub-agents (`SCAN`, `METAR`, `RISK`, `SIZE`, `FILLS`, `CHIEF`) apne desk par active hain. Hukum dein!"}
+        {"role": "assistant", "content": "Boss, **Neural Trading Desk v6.1** live animation ke saath active hai. Saare 6 sub-agents data stream bhej rahe hain!"}
     ]
 
 def add_desk_log(agent, msg):
@@ -108,8 +103,8 @@ st.markdown(f"""
 <div class="top-bar">
     <div>
         <span style="color:#00ff88; font-weight:800; font-size:16px;">⚡ STARK AI</span>
-        <span style="background:#1e293b; color:#38bdf8; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:10px;">🖥️ AI Desk v6.0</span>
-        <span style="background:#052e16; color:#00ff88; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:6px;">● LIVE NEURAL FLOOR</span>
+        <span style="background:#1e293b; color:#38bdf8; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:10px;">🖥️ AI Desk v6.1</span>
+        <span style="background:#052e16; color:#00ff88; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:6px;">● LIVE NEURAL STREAM</span>
     </div>
     <div style="display:flex; gap:18px; align-items:center;">
         <div><span style="font-size:10px; color:#94a3b8;">VAULT TARGET</span><br><b style="color:#38bdf8;">${tgt:.2f}</b></div>
@@ -121,72 +116,132 @@ st.markdown(f"""
 # --- 3-COLUMN FUTURISTIC TRADING DESK ---
 col_left, col_mid, col_right = st.columns([1.15, 1.15, 1.0])
 
-# === LEFT COLUMN: ANIMATED MULTI-AGENT FLOOR + HUB NETWORK ===
+# === LEFT COLUMN: LIVE ANIMATED MULTI-AGENT NETWORK ===
 with col_left:
-    st.markdown('<div class="panel-hdr"><span>🏢 LIVE AGENT TRADING FLOOR</span><span style="color:#00ff88;">6 AGENTS ONLINE</span></div>', unsafe_allow_html=True)
+    st.markdown('<div class="panel-hdr"><span>🏢 LIVE AGENT TRADING FLOOR</span><span style="color:#00ff88;">● STREAMING</span></div>', unsafe_allow_html=True)
     act = st.session_state.active_agent
     bub = st.session_state.last_bubble
 
+    # Active Agent Coordinates for Radar Pulse
+    coords = {
+        "MODELS": (180, 34), "SCAN": (70, 63), "METAR": (290, 63),
+        "RISK": (70, 171), "SIZE": (290, 171), "FILLS": (180, 195), "CHIEF": (180, 115)
+    }
+    ax, ay = coords.get(act, (70, 63))
+
     floor_html = f"""
     <div style="background:#080c14; border:1px solid #1e293b; border-radius:10px; padding:10px; font-family:'JetBrains Mono',monospace; color:#e2e8f0;">
+      <style>
+        @keyframes dataFlow {{
+          from {{ stroke-dashoffset: 24; }}
+          to {{ stroke-dashoffset: 0; }}
+        }}
+        @keyframes corePulse {{
+          0%, 100% {{ r: 30; opacity: 1; }}
+          50% {{ r: 33; opacity: 0.88; }}
+        }}
+        @keyframes radarRing {{
+          0% {{ r: 16; opacity: 0.9; stroke-width: 3; }}
+          100% {{ r: 38; opacity: 0; stroke-width: 0.5; }}
+        }}
+        @keyframes floatBot {{
+          0%, 100% {{ transform: translateY(0px); }}
+          50% {{ transform: translateY(-3px); }}
+        }}
+        .beam {{
+          stroke-dasharray: 6, 6;
+          animation: dataFlow 0.7s linear infinite;
+        }}
+        .ceo-core {{
+          animation: corePulse 2s ease-in-out infinite;
+        }}
+        .radar {{
+          fill: none;
+          stroke: #00ff88;
+          animation: radarRing 1.4s ease-out infinite;
+        }}
+        .bot-group {{
+          animation: floatBot 2.6s ease-in-out infinite;
+        }}
+      </style>
+
       <!-- Live Speech Bubble -->
       <div style="background:#111827; border:1px solid #00ff8866; border-radius:8px; padding:7px 10px; font-size:11px; color:#00ff88; margin-bottom:10px;">
         💬 <b>[{act}]:</b> {bub}
       </div>
-      <!-- Animated SVG Hub & Spoke Network (Reference 1) -->
-      <svg viewBox="0 0 360 230" width="100%" style="background:radial-gradient(circle at center, #111b33 0%, #070a12 75%); border-radius:8px; border:1px solid #1e293b;">
+
+      <!-- Live Animated SVG Hub & Spoke Network -->
+      <svg viewBox="0 0 360 232" width="100%" style="background:radial-gradient(circle at center, #111b33 0%, #070a12 75%); border-radius:8px; border:1px solid #1e293b;">
         <defs>
-          <filter id="glow"><feGaussianBlur stdDeviation="2.5" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+          <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
         </defs>
-        <!-- Connecting Data Beams -->
-        <line x1="180" y1="115" x2="180" y2="35" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="4,4"/>
-        <line x1="180" y1="115" x2="70" y2="65" stroke="#ef4444" stroke-width="2" stroke-dasharray="4,4"/>
-        <line x1="180" y1="115" x2="290" y2="65" stroke="#10b981" stroke-width="2" stroke-dasharray="4,4"/>
-        <line x1="180" y1="115" x2="70" y2="170" stroke="#3b82f6" stroke-width="2" stroke-dasharray="4,4"/>
-        <line x1="180" y1="115" x2="290" y2="170" stroke="#f97316" stroke-width="2" stroke-dasharray="4,4"/>
-        <line x1="180" y1="115" x2="180" y2="195" stroke="#06b6d4" stroke-width="2" stroke-dasharray="4,4"/>
+
+        <!-- Moving Data Beams (Outer Agents -> Center CEO) -->
+        <line class="beam" x1="180" y1="35" x2="180" y2="115" stroke="#a78bfa" stroke-width="2.2"/>
+        <line class="beam" x1="70" y1="65" x2="180" y2="115" stroke="#f87171" stroke-width="2.2"/>
+        <line class="beam" x1="290" y1="65" x2="180" y2="115" stroke="#34d399" stroke-width="2.2"/>
+        <line class="beam" x1="70" y1="170" x2="180" y2="115" stroke="#60a5fa" stroke-width="2.2"/>
+        <line class="beam" x1="290" y1="170" x2="180" y2="115" stroke="#fb923c" stroke-width="2.2"/>
+        <line class="beam" x1="180" y1="195" x2="180" y2="115" stroke="#22d3ee" stroke-width="2.2"/>
+
+        <!-- Outer Mesh Ring -->
+        <polygon points="180,35 290,65 290,170 180,195 70,170 70,65" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
+
+        <!-- Active Agent Radar Ping -->
+        <circle class="radar" cx="{ax}" cy="{ay}" r="18"/>
 
         <!-- Center CHIEF CEO Core -->
-        <circle cx="180" cy="115" r="30" fill="#f8fafc" filter="url(#glow)"/>
+        <circle class="ceo-core" cx="180" cy="115" r="30" fill="#f8fafc" filter="url(#glow)"/>
         <rect x="171" y="106" width="5" height="14" rx="2" fill="#090d16"/>
         <rect x="184" y="106" width="5" height="14" rx="2" fill="#090d16"/>
-        <text x="180" y="156" fill="#00ff88" font-size="9" font-weight="bold" text-anchor="middle">CHIEF CEO</text>
+        <text x="180" y="158" fill="#00ff88" font-size="9" font-weight="bold" text-anchor="middle">CHIEF CEO</text>
 
-        <!-- Top: MODELS (Purple Hex) -->
-        <polygon points="180,14 198,24 198,44 180,54 162,44 162,24" fill="#8b5cf6"/>
-        <rect x="174" y="29" width="3" height="8" rx="1" fill="#090d16"/><rect x="182" y="29" width="3" height="8" rx="1" fill="#090d16"/>
-        <text x="180" y="65" fill="#c4b5fd" font-size="8" text-anchor="middle">MODELS</text>
+        <!-- Top: MODELS -->
+        <g class="bot-group">
+          <polygon points="180,14 198,24 198,44 180,54 162,44 162,24" fill="#8b5cf6"/>
+          <rect x="174" y="29" width="3" height="8" rx="1" fill="#090d16"/><rect x="182" y="29" width="3" height="8" rx="1" fill="#090d16"/>
+          <text x="180" y="65" fill="#c4b5fd" font-size="8" text-anchor="middle">MODELS</text>
+        </g>
 
-        <!-- Top-Left: SCAN (Red) -->
-        <rect x="48" y="47" width="44" height="32" rx="14" fill="#ef4444"/>
-        <rect x="63" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="73" y="58" width="3" height="8" rx="1" fill="#090d16"/>
-        <text x="70" y="90" fill="#fca5a5" font-size="8" text-anchor="middle">SCAN</text>
+        <!-- Top-Left: SCAN -->
+        <g class="bot-group">
+          <rect x="48" y="47" width="44" height="32" rx="14" fill="#ef4444"/>
+          <rect x="63" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="73" y="58" width="3" height="8" rx="1" fill="#090d16"/>
+          <text x="70" y="90" fill="#fca5a5" font-size="8" text-anchor="middle">SCAN</text>
+        </g>
 
-        <!-- Top-Right: METAR (Green) -->
-        <rect x="268" y="47" width="44" height="32" rx="14" fill="#10b981"/>
-        <rect x="283" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="293" y="58" width="3" height="8" rx="1" fill="#090d16"/>
-        <text x="290" y="90" fill="#6ee7b7" font-size="8" text-anchor="middle">METAR</text>
+        <!-- Top-Right: METAR -->
+        <g class="bot-group">
+          <rect x="268" y="47" width="44" height="32" rx="14" fill="#10b981"/>
+          <rect x="283" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="293" y="58" width="3" height="8" rx="1" fill="#090d16"/>
+          <text x="290" y="90" fill="#6ee7b7" font-size="8" text-anchor="middle">METAR</text>
+        </g>
 
-        <!-- Bottom-Left: RISK (Blue Triangle) -->
-        <polygon points="70,146 92,184 48,184" fill="#3b82f6"/>
-        <rect x="65" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="72" y="166" width="3" height="7" rx="1" fill="#090d16"/>
-        <text x="70" y="196" fill="#93c5fd" font-size="8" text-anchor="middle">RISK</text>
+        <!-- Bottom-Left: RISK -->
+        <g class="bot-group">
+          <polygon points="70,146 92,184 48,184" fill="#3b82f6"/>
+          <rect x="65" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="72" y="166" width="3" height="7" rx="1" fill="#090d16"/>
+          <text x="70" y="196" fill="#93c5fd" font-size="8" text-anchor="middle">RISK</text>
+        </g>
 
-        <!-- Bottom-Right: SIZE (Orange Triangle) -->
-        <polygon points="290,146 312,184 268,184" fill="#f97316"/>
-        <rect x="285" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="292" y="166" width="3" height="7" rx="1" fill="#090d16"/>
-        <text x="290" y="196" fill="#fdba74" font-size="8" text-anchor="middle">SIZE</text>
+        <!-- Bottom-Right: SIZE -->
+        <g class="bot-group">
+          <polygon points="290,146 312,184 268,184" fill="#f97316"/>
+          <rect x="285" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="292" y="166" width="3" height="7" rx="1" fill="#090d16"/>
+          <text x="290" y="196" fill="#fdba74" font-size="8" text-anchor="middle">SIZE</text>
+        </g>
 
-        <!-- Bottom: FILLS (Cyan Drop) -->
-        <circle cx="180" cy="195" r="16" fill="#06b6d4"/>
-        <rect x="174" y="190" width="3" height="8" rx="1" fill="#090d16"/><rect x="183" y="190" width="3" height="8" rx="1" fill="#090d16"/>
-        <text x="180" y="222" fill="#67e8f9" font-size="8" text-anchor="middle">FILLS</text>
+        <!-- Bottom: FILLS -->
+        <g class="bot-group">
+          <circle cx="180" cy="195" r="16" fill="#06b6d4"/>
+          <rect x="174" y="190" width="3" height="8" rx="1" fill="#090d16"/><rect x="183" y="190" width="3" height="8" rx="1" fill="#090d16"/>
+          <text x="180" y="222" fill="#67e8f9" font-size="8" text-anchor="middle">FILLS</text>
+        </g>
       </svg>
     </div>
     """
-    components.html(floor_html, height=295)
+    components.html(floor_html, height=298)
 
-    # Action Buttons under Floor
     b1, b2, b3 = st.columns(3)
     if b1.button("🔍 Scan", use_container_width=True):
         add_desk_log("SCAN", "Swept 8 hubs: NYC KLGA (EV +2.1x @ $0.19), Seoul (EV +2.5x)")
