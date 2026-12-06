@@ -2,12 +2,13 @@ import streamlit as st
 import streamlit.components.v1 as components
 import requests
 import pandas as pd
+import io
 import re
 from datetime import datetime
 
 # --- PAGE CONFIG ---
 st.set_page_config(
-    page_title="STARK AI // NEURAL TRADING DESK v6.1",
+    page_title="STARK AI // NEURAL TRADING DESK v6.2",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed"
@@ -68,11 +69,11 @@ if "desk_logs" not in st.session_state:
     st.session_state.desk_logs = [
         ("SCAN", "23:35:05 SCAN -> CHIEF Multi-model weather grid synced (8 hubs)"),
         ("RISK", "23:35:10 RISK Vault-Lock guardrail armed at $200.00 floor"),
-        ("EXEC", "23:35:14 FILLS Protocol V2 (pUSD) Hybrid Limit Engine ready")
+        ("EXEC", "23:35:14 FILLS Protocol V2 (pUSD) & Auto-Tax Excel Engine ready")
     ]
 if "ceo_chat" not in st.session_state:
     st.session_state.ceo_chat = [
-        {"role": "assistant", "content": "Boss, **Neural Trading Desk v6.1** live animation ke saath active hai. Saare 6 sub-agents data stream bhej rahe hain!"}
+        {"role": "assistant", "content": "Boss, **Neural Trading Desk v6.2** live hai. Saare 6 sub-agents active hain aur Indian VDA Auto-Tax Excel (`.xlsx`) engine bhi ready hai!"}
     ]
 
 def add_desk_log(agent, msg):
@@ -103,7 +104,7 @@ st.markdown(f"""
 <div class="top-bar">
     <div>
         <span style="color:#00ff88; font-weight:800; font-size:16px;">⚡ STARK AI</span>
-        <span style="background:#1e293b; color:#38bdf8; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:10px;">🖥️ AI Desk v6.1</span>
+        <span style="background:#1e293b; color:#38bdf8; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:10px;">🖥️ AI Desk v6.2</span>
         <span style="background:#052e16; color:#00ff88; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:6px;">● LIVE NEURAL STREAM</span>
     </div>
     <div style="display:flex; gap:18px; align-items:center;">
@@ -122,7 +123,6 @@ with col_left:
     act = st.session_state.active_agent
     bub = st.session_state.last_bubble
 
-    # Active Agent Coordinates for Radar Pulse
     coords = {
         "MODELS": (180, 34), "SCAN": (70, 63), "METAR": (290, 63),
         "RISK": (70, 171), "SIZE": (290, 171), "FILLS": (180, 195), "CHIEF": (180, 115)
@@ -148,35 +148,21 @@ with col_left:
           0%, 100% {{ transform: translateY(0px); }}
           50% {{ transform: translateY(-3px); }}
         }}
-        .beam {{
-          stroke-dasharray: 6, 6;
-          animation: dataFlow 0.7s linear infinite;
-        }}
-        .ceo-core {{
-          animation: corePulse 2s ease-in-out infinite;
-        }}
-        .radar {{
-          fill: none;
-          stroke: #00ff88;
-          animation: radarRing 1.4s ease-out infinite;
-        }}
-        .bot-group {{
-          animation: floatBot 2.6s ease-in-out infinite;
-        }}
+        .beam {{ stroke-dasharray: 6, 6; animation: dataFlow 0.7s linear infinite; }}
+        .ceo-core {{ animation: corePulse 2s ease-in-out infinite; }}
+        .radar {{ fill: none; stroke: #00ff88; animation: radarRing 1.4s ease-out infinite; }}
+        .bot-group {{ animation: floatBot 2.6s ease-in-out infinite; }}
       </style>
 
-      <!-- Live Speech Bubble -->
       <div style="background:#111827; border:1px solid #00ff8866; border-radius:8px; padding:7px 10px; font-size:11px; color:#00ff88; margin-bottom:10px;">
         💬 <b>[{act}]:</b> {bub}
       </div>
 
-      <!-- Live Animated SVG Hub & Spoke Network -->
       <svg viewBox="0 0 360 232" width="100%" style="background:radial-gradient(circle at center, #111b33 0%, #070a12 75%); border-radius:8px; border:1px solid #1e293b;">
         <defs>
           <filter id="glow"><feGaussianBlur stdDeviation="3" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
         </defs>
 
-        <!-- Moving Data Beams (Outer Agents -> Center CEO) -->
         <line class="beam" x1="180" y1="35" x2="180" y2="115" stroke="#a78bfa" stroke-width="2.2"/>
         <line class="beam" x1="70" y1="65" x2="180" y2="115" stroke="#f87171" stroke-width="2.2"/>
         <line class="beam" x1="290" y1="65" x2="180" y2="115" stroke="#34d399" stroke-width="2.2"/>
@@ -184,54 +170,44 @@ with col_left:
         <line class="beam" x1="290" y1="170" x2="180" y2="115" stroke="#fb923c" stroke-width="2.2"/>
         <line class="beam" x1="180" y1="195" x2="180" y2="115" stroke="#22d3ee" stroke-width="2.2"/>
 
-        <!-- Outer Mesh Ring -->
         <polygon points="180,35 290,65 290,170 180,195 70,170 70,65" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3,3"/>
-
-        <!-- Active Agent Radar Ping -->
         <circle class="radar" cx="{ax}" cy="{ay}" r="18"/>
 
-        <!-- Center CHIEF CEO Core -->
         <circle class="ceo-core" cx="180" cy="115" r="30" fill="#f8fafc" filter="url(#glow)"/>
         <rect x="171" y="106" width="5" height="14" rx="2" fill="#090d16"/>
         <rect x="184" y="106" width="5" height="14" rx="2" fill="#090d16"/>
         <text x="180" y="158" fill="#00ff88" font-size="9" font-weight="bold" text-anchor="middle">CHIEF CEO</text>
 
-        <!-- Top: MODELS -->
         <g class="bot-group">
           <polygon points="180,14 198,24 198,44 180,54 162,44 162,24" fill="#8b5cf6"/>
           <rect x="174" y="29" width="3" height="8" rx="1" fill="#090d16"/><rect x="182" y="29" width="3" height="8" rx="1" fill="#090d16"/>
           <text x="180" y="65" fill="#c4b5fd" font-size="8" text-anchor="middle">MODELS</text>
         </g>
 
-        <!-- Top-Left: SCAN -->
         <g class="bot-group">
           <rect x="48" y="47" width="44" height="32" rx="14" fill="#ef4444"/>
           <rect x="63" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="73" y="58" width="3" height="8" rx="1" fill="#090d16"/>
           <text x="70" y="90" fill="#fca5a5" font-size="8" text-anchor="middle">SCAN</text>
         </g>
 
-        <!-- Top-Right: METAR -->
         <g class="bot-group">
           <rect x="268" y="47" width="44" height="32" rx="14" fill="#10b981"/>
           <rect x="283" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="293" y="58" width="3" height="8" rx="1" fill="#090d16"/>
           <text x="290" y="90" fill="#6ee7b7" font-size="8" text-anchor="middle">METAR</text>
         </g>
 
-        <!-- Bottom-Left: RISK -->
         <g class="bot-group">
           <polygon points="70,146 92,184 48,184" fill="#3b82f6"/>
           <rect x="65" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="72" y="166" width="3" height="7" rx="1" fill="#090d16"/>
           <text x="70" y="196" fill="#93c5fd" font-size="8" text-anchor="middle">RISK</text>
         </g>
 
-        <!-- Bottom-Right: SIZE -->
         <g class="bot-group">
           <polygon points="290,146 312,184 268,184" fill="#f97316"/>
           <rect x="285" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="292" y="166" width="3" height="7" rx="1" fill="#090d16"/>
           <text x="290" y="196" fill="#fdba74" font-size="8" text-anchor="middle">SIZE</text>
         </g>
 
-        <!-- Bottom: FILLS -->
         <g class="bot-group">
           <circle cx="180" cy="195" r="16" fill="#06b6d4"/>
           <rect x="174" y="190" width="3" height="8" rx="1" fill="#090d16"/><rect x="183" y="190" width="3" height="8" rx="1" fill="#090d16"/>
@@ -252,7 +228,11 @@ with col_left:
             st.session_state.balance = round(st.session_state.balance + pnl, 2)
             st.session_state.trade_ledger.append({
                 "Time_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "Market": "NYC KLGA Bracket", "Stake": next_size, "PnL": pnl, "Balance": st.session_state.balance
+                "Market": "NYC KLGA Bracket",
+                "Action": "Limit Buy @ $0.20 -> Auto-TP @ $0.70",
+                "Stake_pUSD": next_size,
+                "PnL_pUSD": pnl,
+                "Balance_pUSD": st.session_state.balance
             })
             add_desk_log("FILLS", f"Auto-TP @ $0.70 filled! +${pnl:.2f} pUSD locked")
             st.rerun()
@@ -260,6 +240,14 @@ with col_left:
         if next_size > 0:
             loss = min(next_size, max(0.0, st.session_state.balance - tgt)) if st.session_state.vault_locked else next_size
             st.session_state.balance = round(st.session_state.balance - loss, 2)
+            st.session_state.trade_ledger.append({
+                "Time_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Market": "Chicago KORD Bracket",
+                "Action": "Stop-Loss / Settled Loss",
+                "Stake_pUSD": loss,
+                "PnL_pUSD": -loss,
+                "Balance_pUSD": st.session_state.balance
+            })
             add_desk_log("RISK", f"Stop-loss capped at -${loss:.2f}. Vault intact.")
             st.rerun()
 
@@ -304,7 +292,7 @@ with col_mid:
         st.session_state.ceo_chat.append({"role": "assistant", "content": rep})
         st.rerun()
 
-# === RIGHT COLUMN: DESK.PY RULES + DESK.LOG TERMINAL ===
+# === RIGHT COLUMN: DESK.PY RULES + DESK.LOG TERMINAL + AUTO-TAX EXCEL ===
 with col_right:
     st.markdown('<div class="panel-hdr"><span>⚙️ DESK.PY</span><span style="color:#64748b;">LIVE PARAMETERS</span></div>', unsafe_allow_html=True)
     st.markdown(f"""
@@ -327,6 +315,42 @@ with col_right:
     logs_html += '</div>'
     st.markdown(logs_html, unsafe_allow_html=True)
 
+    # Auto-Tax Formatted Excel Export (.xlsx)
     if st.session_state.trade_ledger:
-        csv_data = pd.DataFrame(st.session_state.trade_ledger).to_csv(index=False).encode("utf-8")
-        st.download_button("📥 Export Tax CSV", data=csv_data, file_name="stark_v6_ledger.csv", mime="text/csv", use_container_width=True)
+        USD_TO_INR = 88.0
+        df_trades = pd.DataFrame(st.session_state.trade_ledger)
+        df_trades["PnL_INR"] = (df_trades["PnL_pUSD"] * USD_TO_INR).round(2)
+
+        gross_profit_usd = df_trades[df_trades["PnL_pUSD"] > 0]["PnL_pUSD"].sum()
+        total_loss_usd = abs(df_trades[df_trades["PnL_pUSD"] < 0]["PnL_pUSD"].sum())
+        gross_profit_inr = round(gross_profit_usd * USD_TO_INR, 2)
+        tax_30_pct = round(gross_profit_inr * 0.30, 2)
+        cess_4_pct = round(tax_30_pct * 0.04, 2)
+        total_tax_inr = round(tax_30_pct + cess_4_pct, 2)
+        net_after_tax_inr = round(gross_profit_inr - total_tax_inr, 2)
+
+        df_summary = pd.DataFrame([
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "Total Winning Trades Profit (Gross Gain)", "Amount (USD)": round(gross_profit_usd, 2), "Amount (INR)": gross_profit_inr},
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "Total Losing Trades (Non-Deductible under Sec 115BBH)", "Amount (USD)": round(total_loss_usd, 2), "Amount (INR)": round(total_loss_usd * USD_TO_INR, 2)},
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "Flat 30% VDA Income Tax", "Amount (USD)": "-", "Amount (INR)": tax_30_pct},
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "4% Health & Education Cess", "Amount (USD)": "-", "Amount (INR)": cess_4_pct},
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "TOTAL ESTIMATED TAX PAYABLE (31.2%)", "Amount (USD)": "-", "Amount (INR)": total_tax_inr},
+            {"Particulars (Indian VDA Tax - Sec 115BBH)": "NET CLEAN PROFIT IN HAND (After Tax)", "Amount (USD)": "-", "Amount (INR)": net_after_tax_inr},
+        ])
+
+        excel_buffer = io.BytesIO()
+        with pd.ExcelWriter(excel_buffer, engine="openpyxl") as writer:
+            df_summary.to_excel(writer, sheet_name="Tax_Summary_INR", index=False)
+            df_trades.to_excel(writer, sheet_name="Trade_Ledger", index=False)
+            for sheet in writer.sheets.values():
+                for col in sheet.columns:
+                    max_len = max(len(str(cell.value or "")) for cell in col) + 4
+                    sheet.column_dimensions[col[0].column_letter].width = max_len
+
+        st.download_button(
+            "📊 Download Auto-Tax Excel (.xlsx)",
+            data=excel_buffer.getvalue(),
+            file_name="Stark_AI_Indian_Tax_Report.xlsx",
+            mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            use_container_width=True
+        )
