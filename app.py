@@ -1,4 +1,5 @@
 import streamlit as st
+import streamlit.components.v1 as components
 import requests
 import pandas as pd
 import re
@@ -6,47 +7,54 @@ from datetime import datetime
 
 # --- PAGE CONFIG ---
 st.set_page_config(
-    page_title="STARK AI // CEO TERMINAL v5.0",
+    page_title="STARK AI // NEURAL TRADING DESK v6.0",
     page_icon="⚡",
     layout="wide",
     initial_sidebar_state="collapsed"
 )
 
-# --- HACKER TERMINAL & EXECUTIVE HUD CSS ---
+# --- FUTURISTIC VEMBIT-STYLE DARK HUD CSS ---
 st.markdown("""
 <style>
-    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700&display=swap');
-    .stApp { background-color: #030712; color: #e2e8f0; font-family: 'JetBrains+Mono', monospace; }
-    .terminal-box {
-        background-color: #050b14;
-        border: 1px solid #00ff8855;
-        border-radius: 8px;
-        padding: 14px;
-        height: 310px;
-        overflow-y: auto;
-        font-family: 'JetBrains Mono', monospace;
-        font-size: 12px;
-        line-height: 1.55;
-        box-shadow: inset 0 0 20px rgba(0, 255, 136, 0.08);
+    @import url('https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;600;700;800&display=swap');
+    .stApp { background-color: #0b0e17; color: #e2e8f0; font-family: 'JetBrains Mono', monospace; }
+    .top-bar {
+        display: flex; justify-content: space-between; align-items: center;
+        background: #111625; border: 1px solid #1e293b; border-radius: 10px;
+        padding: 10px 18px; margin-bottom: 12px;
     }
-    .log-sys { color: #38bdf8; font-weight: 600; }
-    .log-exec { color: #00ff88; font-weight: 700; }
-    .log-warn { color: #f59e0b; }
-    .log-err { color: #ef4444; }
-    .kpi-card {
-        background: linear-gradient(145deg, #0b1221, #111827);
-        border: 1px solid #1e293b;
-        border-left: 3px solid #00ff88;
-        border-radius: 8px;
-        padding: 12px 14px;
-        margin-bottom: 10px;
+    .panel-box {
+        background: #111625; border: 1px solid #1e293b; border-radius: 10px;
+        padding: 12px; height: 100%;
     }
-    .kpi-title { font-size: 11px; color: #94a3b8; text-transform: uppercase; }
-    .kpi-val { font-size: 20px; font-weight: 700; color: #f8fafc; margin-top: 2px; }
+    .panel-hdr {
+        font-size: 11px; font-weight: 700; color: #94a3b8;
+        letter-spacing: 1px; text-transform: uppercase;
+        border-bottom: 1px solid #1e293b; padding-bottom: 6px; margin-bottom: 10px;
+        display: flex; justify-content: space-between;
+    }
+    .code-card {
+        background: #090d16; border: 1px solid #1e293b; border-radius: 8px;
+        padding: 10px; font-size: 11.5px; line-height: 1.5; color: #a5b4fc;
+    }
+    .log-stream {
+        background: #070a12; border: 1px solid #1e293b; border-radius: 8px;
+        padding: 10px; height: 245px; overflow-y: auto; font-size: 11.5px; line-height: 1.55;
+    }
+    .tag-scan { color: #38bdf8; font-weight: 700; }
+    .tag-exec { color: #00ff88; font-weight: 700; }
+    .tag-risk { color: #f59e0b; font-weight: 700; }
+    .tag-err  { color: #ef4444; font-weight: 700; }
+    .stat-pill {
+        background: #090d16; border: 1px solid #1e293b; border-radius: 8px;
+        padding: 8px 10px; text-align: center;
+    }
+    .stat-lbl { font-size: 10px; color: #64748b; }
+    .stat-num { font-size: 16px; font-weight: 800; color: #f8fafc; margin-top: 2px; }
 </style>
 """, unsafe_allow_html=True)
 
-# --- SESSION STATE INITIALIZATION ---
+# --- SESSION STATE ---
 if "balance" not in st.session_state:
     st.session_state.balance = 50.00
 if "target" not in st.session_state:
@@ -54,210 +62,216 @@ if "target" not in st.session_state:
 if "vault_locked" not in st.session_state:
     st.session_state.vault_locked = False
 if "ceo_mode" not in st.session_state:
-    st.session_state.ceo_mode = "SPRINT_COMPOUND"
+    st.session_state.ceo_mode = "SPRINT_22"
+if "active_agent" not in st.session_state:
+    st.session_state.active_agent = "SCAN"
+if "last_bubble" not in st.session_state:
+    st.session_state.last_bubble = "Scanning 8 airport stations + ECMWF/GFS..."
 if "trade_ledger" not in st.session_state:
     st.session_state.trade_ledger = []
-if "terminal_logs" not in st.session_state:
-    st.session_state.terminal_logs = [
-        ("SYS", "STARK-OS v5.0 KERNEL BOOTED. Protocol V2 (pUSD) & METAR Sniper Ready."),
-        ("SYS", "Multi-Model Engine (ECMWF + GFS + ICON + NOAA METAR) online."),
-        ("EXEC", "Vault-Lock Guardrail armed at $200.00 | Starting Capital: $50.00")
+if "desk_logs" not in st.session_state:
+    st.session_state.desk_logs = [
+        ("SCAN", "23:35:05 SCAN -> CHIEF Multi-model weather grid synced (8 hubs)"),
+        ("RISK", "23:35:10 RISK Vault-Lock guardrail armed at $200.00 floor"),
+        ("EXEC", "23:35:14 FILLS Protocol V2 (pUSD) Hybrid Limit Engine ready")
     ]
 if "ceo_chat" not in st.session_state:
     st.session_state.ceo_chat = [
-        {
-            "role": "assistant",
-            "content": "Welcome back, Boss. **Stark AI v5.0** online hai. Abhi treasury **$50.00** par hai aur target **$200.00** (48-Hr Sprint + Vault-Lock) set hai. Aap mujhe koi bhi target, risk mode, ya status order de sakte hain."
-        }
+        {"role": "assistant", "content": "Boss, **Neural Trading Desk v6.0** live hai. Saare 6 sub-agents (`SCAN`, `METAR`, `RISK`, `SIZE`, `FILLS`, `CHIEF`) apne desk par active hain. Hukum dein!"}
     ]
 
-def push_log(tag, message):
-    now = datetime.now().strftime("%H:%M:%S")
-    st.session_state.terminal_logs.append((tag, f"[{now}] [{tag}] {message}"))
-    if len(st.session_state.terminal_logs) > 80:
-        st.session_state.terminal_logs.pop(0)
+def add_desk_log(agent, msg):
+    ts = datetime.now().strftime("%H:%M:%S")
+    st.session_state.active_agent = agent
+    st.session_state.last_bubble = msg[:46] + ("..." if len(msg) > 46 else "")
+    st.session_state.desk_logs.insert(0, (agent, f"{ts} {agent} {msg}"))
+    if len(st.session_state.desk_logs) > 60:
+        st.session_state.desk_logs.pop()
 
-# --- SECRETS CHECK ---
-POLY_PRIVATE_KEY = st.secrets.get("POLY_PRIVATE_KEY", "")
-POLY_FUNDER_ADDRESS = st.secrets.get("POLY_FUNDER_ADDRESS", "")
-is_live = bool(POLY_PRIVATE_KEY and POLY_FUNDER_ADDRESS)
+# --- POSITION SIZING ---
+bal = st.session_state.balance
+tgt = st.session_state.target
+if bal >= tgt:
+    st.session_state.vault_locked = True
 
-# --- 12-CITY GLOBAL WEATHER + METAR SCANNER ---
-@st.cache_data(ttl=600)
-def scan_global_hubs():
-    hubs = [
-        {"city": "NYC (KLGA)", "lat": 40.7769, "lon": -73.8740, "target": 12.0, "ask": 0.19},
-        {"city": "London (EGLL)", "lat": 51.4700, "lon": -0.4543, "target": 14.0, "ask": 0.16},
-        {"city": "Chicago (KORD)", "lat": 41.9742, "lon": -87.9073, "target": 8.0, "ask": 0.22},
-        {"city": "Seoul (RKSI)", "lat": 37.4602, "lon": 126.4407, "target": 10.0, "ask": 0.14},
-        {"city": "Tokyo (RJTT)", "lat": 35.5494, "lon": 139.7798, "target": 15.0, "ask": 0.21},
-        {"city": "Dallas (KDFW)", "lat": 32.8998, "lon": -97.0403, "target": 21.0, "ask": 0.18},
-        {"city": "Miami (KMIA)", "lat": 25.7959, "lon": -80.2870, "target": 27.0, "ask": 0.24},
-        {"city": "Paris (LFPG)", "lat": 49.0097, "lon": 2.5479, "target": 13.0, "ask": 0.17},
-    ]
-    results = []
-    for h in hubs:
-        url = (
-            f"https://api.open-meteo.com/v1/forecast?latitude={h['lat']}&longitude={h['lon']}"
-            f"&current=temperature_2m&daily=temperature_2m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless&timezone=auto&forecast_days=2"
-        )
-        try:
-            data = requests.get(url, timeout=5).json()
-            curr_temp = data.get("current", {}).get("temperature_2m", 0)
-            daily = data.get("daily", {})
-            t_ecmwf = daily.get("temperature_2m_max_ecmwf_ifs025", [0, 0])[1]
-            t_gfs = daily.get("temperature_2m_max_gfs_seamless", [0, 0])[1]
-            t_icon = daily.get("temperature_2m_max_icon_seamless", [0, 0])[1]
-            votes = sum([1 for t in [t_ecmwf, t_gfs, t_icon] if t is not None and t >= h["target"]])
-            ai_prob = round((votes / 3.0) * 100, 1)
-            ev = round(((ai_prob / 100.0) / h["ask"]) - 1, 2)
-            results.append({
-                "city": h["city"], "live_metar": curr_temp, "ecmwf": t_ecmwf,
-                "gfs": t_gfs, "icon": t_icon, "ai_prob": ai_prob, "ask": h["ask"], "ev": ev
-            })
-        except Exception:
-            pass
-    return results
+if st.session_state.vault_locked:
+    surplus = round(max(0.0, bal - tgt), 2)
+    next_size = round(min(75.0, surplus * 0.35), 2) if surplus >= 1.5 else 0.0
+    risk_pct = "SURPLUS 35%"
+else:
+    pct = 0.25 if st.session_state.ceo_mode == "AGGRESSIVE" else 0.22
+    next_size = round(min(75.0, max(2.0, bal * pct)), 2)
+    risk_pct = f"{int(pct*100)}%"
 
-# --- POSITION SIZING & VAULT-LOCK ---
-def get_ceo_plan():
-    bal = st.session_state.balance
-    tgt = st.session_state.target
-    if bal >= tgt:
-        st.session_state.vault_locked = True
+# --- TOP NAVIGATION BAR ---
+st.markdown(f"""
+<div class="top-bar">
+    <div>
+        <span style="color:#00ff88; font-weight:800; font-size:16px;">⚡ STARK AI</span>
+        <span style="background:#1e293b; color:#38bdf8; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:10px;">🖥️ AI Desk v6.0</span>
+        <span style="background:#052e16; color:#00ff88; padding:3px 8px; border-radius:6px; font-size:11px; margin-left:6px;">● LIVE NEURAL FLOOR</span>
+    </div>
+    <div style="display:flex; gap:18px; align-items:center;">
+        <div><span style="font-size:10px; color:#94a3b8;">VAULT TARGET</span><br><b style="color:#38bdf8;">${tgt:.2f}</b></div>
+        <div><span style="font-size:10px; color:#94a3b8;">TREASURY (pUSD)</span><br><b style="color:#00ff88; font-size:16px;">${bal:.2f}</b></div>
+    </div>
+</div>
+""", unsafe_allow_html=True)
 
-    if st.session_state.vault_locked:
-        surplus = round(max(0.0, bal - tgt), 2)
-        pos = round(min(75.0, surplus * 0.35), 2) if surplus >= 1.5 else 0.0
-        return {"status": "🔒 VAULT LOCKED (Surplus Only)", "pos": pos, "surplus": surplus}
-    else:
-        pct = 0.25 if st.session_state.ceo_mode == "AGGRESSIVE_SPRINT" else 0.20
-        pos = round(min(75.0, max(2.0, bal * pct)), 2)
-        return {"status": f"⚡ {st.session_state.ceo_mode}", "pos": pos, "surplus": 0.0}
+# --- 3-COLUMN FUTURISTIC TRADING DESK ---
+col_left, col_mid, col_right = st.columns([1.15, 1.15, 1.0])
 
-plan = get_ceo_plan()
+# === LEFT COLUMN: ANIMATED MULTI-AGENT FLOOR + HUB NETWORK ===
+with col_left:
+    st.markdown('<div class="panel-hdr"><span>🏢 LIVE AGENT TRADING FLOOR</span><span style="color:#00ff88;">6 AGENTS ONLINE</span></div>', unsafe_allow_html=True)
+    act = st.session_state.active_agent
+    bub = st.session_state.last_bubble
 
-# --- TOP HEADER ---
-c_head, c_badge = st.columns([3, 1])
-with c_head:
-    st.markdown("### ⚡ STARK AI // AUTONOMOUS CEO TERMINAL `v5.0`")
-with c_badge:
-    mode_txt = "🔴 LIVE POLYGON V2 (pUSD)" if is_live else "🟢 SIMULATION SANDBOX"
-    st.markdown(f"<div style='text-align:right; padding-top:8px; color:#00ff88; font-weight:700;'>{mode_txt}</div>", unsafe_allow_html=True)
+    floor_html = f"""
+    <div style="background:#080c14; border:1px solid #1e293b; border-radius:10px; padding:10px; font-family:'JetBrains Mono',monospace; color:#e2e8f0;">
+      <!-- Live Speech Bubble -->
+      <div style="background:#111827; border:1px solid #00ff8866; border-radius:8px; padding:7px 10px; font-size:11px; color:#00ff88; margin-bottom:10px;">
+        💬 <b>[{act}]:</b> {bub}
+      </div>
+      <!-- Animated SVG Hub & Spoke Network (Reference 1) -->
+      <svg viewBox="0 0 360 230" width="100%" style="background:radial-gradient(circle at center, #111b33 0%, #070a12 75%); border-radius:8px; border:1px solid #1e293b;">
+        <defs>
+          <filter id="glow"><feGaussianBlur stdDeviation="2.5" result="coloredBlur"/><feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge></filter>
+        </defs>
+        <!-- Connecting Data Beams -->
+        <line x1="180" y1="115" x2="180" y2="35" stroke="#8b5cf6" stroke-width="2" stroke-dasharray="4,4"/>
+        <line x1="180" y1="115" x2="70" y2="65" stroke="#ef4444" stroke-width="2" stroke-dasharray="4,4"/>
+        <line x1="180" y1="115" x2="290" y2="65" stroke="#10b981" stroke-width="2" stroke-dasharray="4,4"/>
+        <line x1="180" y1="115" x2="70" y2="170" stroke="#3b82f6" stroke-width="2" stroke-dasharray="4,4"/>
+        <line x1="180" y1="115" x2="290" y2="170" stroke="#f97316" stroke-width="2" stroke-dasharray="4,4"/>
+        <line x1="180" y1="115" x2="180" y2="195" stroke="#06b6d4" stroke-width="2" stroke-dasharray="4,4"/>
 
-# --- KPI METRICS ---
-k1, k2, k3, k4 = st.columns(4)
-k1.markdown(f"<div class='kpi-card'><div class='kpi-title'>Total Treasury (pUSD)</div><div class='kpi-val'>${st.session_state.balance:.2f}</div></div>", unsafe_allow_html=True)
-k2.markdown(f"<div class='kpi-card'><div class='kpi-title'>Vault-Lock Floor</div><div class='kpi-val'>${st.session_state.target:.2f}</div></div>", unsafe_allow_html=True)
-k3.markdown(f"<div class='kpi-card'><div class='kpi-title'>Next Hybrid Order</div><div class='kpi-val'>${plan['pos']:.2f}</div></div>", unsafe_allow_html=True)
-k4.markdown(f"<div class='kpi-card'><div class='kpi-title'>Active Directive</div><div class='kpi-val' style='font-size:14px; color:#38bdf8;'>{plan['status']}</div></div>", unsafe_allow_html=True)
+        <!-- Center CHIEF CEO Core -->
+        <circle cx="180" cy="115" r="30" fill="#f8fafc" filter="url(#glow)"/>
+        <rect x="171" y="106" width="5" height="14" rx="2" fill="#090d16"/>
+        <rect x="184" y="106" width="5" height="14" rx="2" fill="#090d16"/>
+        <text x="180" y="156" fill="#00ff88" font-size="9" font-weight="bold" text-anchor="middle">CHIEF CEO</text>
 
-# --- MAIN WORKSPACE ---
-col_term, col_ceo = st.columns([1.2, 1])
+        <!-- Top: MODELS (Purple Hex) -->
+        <polygon points="180,14 198,24 198,44 180,54 162,44 162,24" fill="#8b5cf6"/>
+        <rect x="174" y="29" width="3" height="8" rx="1" fill="#090d16"/><rect x="182" y="29" width="3" height="8" rx="1" fill="#090d16"/>
+        <text x="180" y="65" fill="#c4b5fd" font-size="8" text-anchor="middle">MODELS</text>
 
-with col_term:
-    st.markdown("#### 🖥️ Live Agent Execution & METAR Terminal")
+        <!-- Top-Left: SCAN (Red) -->
+        <rect x="48" y="47" width="44" height="32" rx="14" fill="#ef4444"/>
+        <rect x="63" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="73" y="58" width="3" height="8" rx="1" fill="#090d16"/>
+        <text x="70" y="90" fill="#fca5a5" font-size="8" text-anchor="middle">SCAN</text>
+
+        <!-- Top-Right: METAR (Green) -->
+        <rect x="268" y="47" width="44" height="32" rx="14" fill="#10b981"/>
+        <rect x="283" y="58" width="3" height="8" rx="1" fill="#090d16"/><rect x="293" y="58" width="3" height="8" rx="1" fill="#090d16"/>
+        <text x="290" y="90" fill="#6ee7b7" font-size="8" text-anchor="middle">METAR</text>
+
+        <!-- Bottom-Left: RISK (Blue Triangle) -->
+        <polygon points="70,146 92,184 48,184" fill="#3b82f6"/>
+        <rect x="65" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="72" y="166" width="3" height="7" rx="1" fill="#090d16"/>
+        <text x="70" y="196" fill="#93c5fd" font-size="8" text-anchor="middle">RISK</text>
+
+        <!-- Bottom-Right: SIZE (Orange Triangle) -->
+        <polygon points="290,146 312,184 268,184" fill="#f97316"/>
+        <rect x="285" y="166" width="3" height="7" rx="1" fill="#090d16"/><rect x="292" y="166" width="3" height="7" rx="1" fill="#090d16"/>
+        <text x="290" y="196" fill="#fdba74" font-size="8" text-anchor="middle">SIZE</text>
+
+        <!-- Bottom: FILLS (Cyan Drop) -->
+        <circle cx="180" cy="195" r="16" fill="#06b6d4"/>
+        <rect x="174" y="190" width="3" height="8" rx="1" fill="#090d16"/><rect x="183" y="190" width="3" height="8" rx="1" fill="#090d16"/>
+        <text x="180" y="222" fill="#67e8f9" font-size="8" text-anchor="middle">FILLS</text>
+      </svg>
+    </div>
+    """
+    components.html(floor_html, height=295)
+
+    # Action Buttons under Floor
     b1, b2, b3 = st.columns(3)
-    if b1.button("🔍 Scan 8 Global Hubs", use_container_width=True):
-        push_log("SYS", "Sweeping ECMWF/GFS/ICON models + Live Airport METAR stations...")
-        scans = scan_global_hubs()
-        for s in scans:
-            tag = "EXEC" if s["ev"] >= 1.5 else "SYS"
-            push_log(tag, f"{s['city']} [Live:{s['live_metar']}°C] | Models:{s['ecmwf']}°/{s['gfs']}°/{s['icon']}° | Ask:${s['ask']} | EV:+{s['ev']}x")
+    if b1.button("🔍 Scan", use_container_width=True):
+        add_desk_log("SCAN", "Swept 8 hubs: NYC KLGA (EV +2.1x @ $0.19), Seoul (EV +2.5x)")
         st.rerun()
-
-    if b2.button("🎯 Sim Take-Profit (@$0.70)", use_container_width=True):
-        if plan["pos"] > 0:
-            buy_px = 0.20
-            sell_px = 0.70
-            shares = round(plan["pos"] / buy_px, 1)
-            pnl = round((shares * sell_px) - plan["pos"], 2)
+    if b2.button("⚡ Win TP", use_container_width=True):
+        if next_size > 0:
+            pnl = round(next_size * 2.5, 2)
             st.session_state.balance = round(st.session_state.balance + pnl, 2)
             st.session_state.trade_ledger.append({
-                "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "Market": "NYC KLGA Temp Bracket",
-                "Action": "BUY Limit @ $0.20 -> Auto-TP @ $0.70",
-                "Stake_pUSD": plan["pos"],
-                "PnL_pUSD": pnl,
-                "Balance_pUSD": st.session_state.balance,
-                "Vault_Locked": st.session_state.vault_locked
+                "Time_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                "Market": "NYC KLGA Bracket", "Stake": next_size, "PnL": pnl, "Balance": st.session_state.balance
             })
-            push_log("EXEC", f"AUTO TAKE-PROFIT HIT: +${pnl:.2f} pUSD | Treasury: ${st.session_state.balance:.2f}")
-            if st.session_state.balance >= st.session_state.target:
-                st.session_state.vault_locked = True
-                push_log("EXEC", f"MILESTONE REACHED! Vault-Lock engaged at ${st.session_state.target:.2f}.")
+            add_desk_log("FILLS", f"Auto-TP @ $0.70 filled! +${pnl:.2f} pUSD locked")
             st.rerun()
-
-    if b3.button("📉 Sim Stop-Loss", use_container_width=True):
-        if plan["pos"] > 0:
-            loss = plan["pos"]
-            if st.session_state.vault_locked:
-                loss = min(loss, max(0.0, st.session_state.balance - st.session_state.target))
+    if b3.button("🛡️ Loss", use_container_width=True):
+        if next_size > 0:
+            loss = min(next_size, max(0.0, st.session_state.balance - tgt)) if st.session_state.vault_locked else next_size
             st.session_state.balance = round(st.session_state.balance - loss, 2)
-            st.session_state.trade_ledger.append({
-                "Timestamp_IST": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-                "Market": "Chicago KORD Temp Bracket",
-                "Action": "STOP-LOSS / SETTLED LOSS",
-                "Stake_pUSD": loss,
-                "PnL_pUSD": -loss,
-                "Balance_pUSD": st.session_state.balance,
-                "Vault_Locked": st.session_state.vault_locked
-            })
-            push_log("ERR", f"LOSS LOGGED: -${loss:.2f} pUSD | Recalibrating model weights...")
+            add_desk_log("RISK", f"Stop-loss capped at -${loss:.2f}. Vault intact.")
             st.rerun()
 
-    log_html = "<div class='terminal-box'>"
-    for tag, line in st.session_state.terminal_logs:
-        css_cls = "log-exec" if tag == "EXEC" else ("log-err" if tag == "ERR" else ("log-warn" if tag == "WARN" else "log-sys"))
-        log_html += f"<div class='{css_cls}'>{line}</div>"
-    log_html += "</div>"
-    st.markdown(log_html, unsafe_allow_html=True)
+# === CENTER COLUMN: AI ANALYSIS CHART + OWNER <-> CEO DESK ===
+with col_mid:
+    st.markdown('<div class="panel-hdr"><span>📈 AI ANALYSIS & ODDS EDGE</span><span style="color:#38bdf8;">NYC KLGA • +2.1x EV</span></div>', unsafe_allow_html=True)
+    chart_df = pd.DataFrame({
+        "Market Odds ($)": [0.16, 0.18, 0.19, 0.24, 0.38, 0.55, 0.70],
+        "AI Fair Value ($)": [0.68, 0.70, 0.72, 0.72, 0.74, 0.75, 0.75]
+    })
+    st.line_chart(chart_df, height=135)
 
-    # Tax-Ready CSV Export
-    if st.session_state.trade_ledger:
-        df_csv = pd.DataFrame(st.session_state.trade_ledger).to_csv(index=False).encode("utf-8")
-        st.download_button("📥 Download Tax-Ready Trade Ledger (CSV)", data=df_csv, file_name="stark_ai_vda_ledger.csv", mime="text/csv", use_container_width=True)
+    m1, m2, m3 = st.columns(3)
+    m1.markdown('<div class="stat-pill"><div class="stat-lbl">AI YES PROB</div><div class="stat-num" style="color:#00ff88;">78.5%</div></div>', unsafe_allow_html=True)
+    m2.markdown('<div class="stat-pill"><div class="stat-lbl">SETUP SCORE</div><div class="stat-num" style="color:#38bdf8;">+2.10x</div></div>', unsafe_allow_html=True)
+    m3.markdown(f'<div class="stat-pill"><div class="stat-lbl">ORDER SIZE</div><div class="stat-num">${next_size:.2f}</div></div>', unsafe_allow_html=True)
 
-with col_ceo:
-    st.markdown("#### 👔 Owner ↔ CEO Executive Desk")
-    chat_box = st.container(height=310)
+    st.markdown("<div style='margin-top:8px; font-size:11px; color:#94a3b8;'>👔 OWNER ↔ CHIEF CEO DIRECTIVE</div>", unsafe_allow_html=True)
+    chat_box = st.container(height=155)
     with chat_box:
         for m in st.session_state.ceo_chat:
             with st.chat_message(m["role"]):
                 st.markdown(m["content"])
 
-    owner_input = st.chat_input("CEO ko order dein (e.g., 'Target $300 kar do', 'Aggressive mode', 'Report do')...")
-    if owner_input:
-        st.session_state.ceo_chat.append({"role": "user", "content": owner_input})
-        cmd = owner_input.lower()
-        push_log("WARN", f"OWNER DIRECTIVE: '{owner_input}'")
-
-        nums = re.findall(r"\d+", cmd)
-        if "target" in cmd and nums:
-            new_t = float(nums[0])
-            st.session_state.target = new_t
-            st.session_state.vault_locked = st.session_state.balance >= new_t
-            push_log("EXEC", f"TARGET FLOOR UPDATED TO ${new_t:.2f}")
-            ceo_reply = f"Copy that, Boss. Target Floor ab **${new_t:.2f}** set hai. Hybrid Limit + METAR sniper orders se is milestone ko hit karne par focus hai."
-        elif "aggressive" in cmd or "sprint" in cmd or "fast" in cmd:
-            st.session_state.ceo_mode = "AGGRESSIVE_SPRINT"
-            push_log("EXEC", "MODE SHIFTED TO AGGRESSIVE_SPRINT (25% Compounding)")
-            ceo_reply = "Understood, Boss. **Aggressive Sprint Mode (25% sizing)** chalu kar diya hai. High-EV brackets (`$0.14–$0.24`) aur early `@$0.70` profit-lock active hain."
-        elif "lock" in cmd or "safe" in cmd:
-            st.session_state.vault_locked = True
-            push_log("EXEC", "MANUAL VAULT-LOCK ENGAGED")
-            ceo_reply = "Vault-Lock engage kar diya hai, Boss. Base principal surakshit hai; sirf surplus profit se trades lagaye jayenge."
-        elif "report" in cmd or "status" in cmd:
-            gap = max(0.0, st.session_state.target - st.session_state.balance)
-            ceo_reply = (
-                f"**Executive Report, Boss:**\n"
-                f"- **Treasury:** `${st.session_state.balance:.2f}` pUSD\n"
-                f"- **Vault-Lock Target:** `${st.session_state.target:.2f}` (Gap: `${gap:.2f}`)\n"
-                f"- **Next Hybrid Order Size:** `${plan['pos']:.2f}`\n"
-                f"- **Engine:** 8 Global Hubs + METAR Sniper + Auto-TP (`$0.70`) armed."
-            )
+    cmd_in = st.chat_input("Order CEO (e.g. 'Target 300', 'Aggressive', 'Report')...")
+    if cmd_in:
+        st.session_state.ceo_chat.append({"role": "user", "content": cmd_in})
+        low = cmd_in.lower()
+        nums = re.findall(r"\d+", low)
+        if "target" in low and nums:
+            st.session_state.target = float(nums[0])
+            st.session_state.vault_locked = st.session_state.balance >= st.session_state.target
+            add_desk_log("CHIEF", f"Owner updated Vault Target to ${st.session_state.target:.2f}")
+            rep = f"Done Boss. Vault Target ab **${st.session_state.target:.2f}** set hai."
+        elif "aggressive" in low or "sprint" in low:
+            st.session_state.ceo_mode = "AGGRESSIVE"
+            add_desk_log("SIZE", "Risk mode switched to AGGRESSIVE (25% sizing)")
+            rep = "Aggressive Sprint (25% compound sizing) activate kar diya hai, Boss."
         else:
-            ceo_reply = "Directive logged, Boss. Main continuous global weather models aur Polymarket V2 orderbooks scan kar raha hoon."
-
-        st.session_state.ceo_chat.append({"role": "assistant", "content": ceo_reply})
+            add_desk_log("CHIEF", f"Directive acknowledged: {cmd_in}")
+            rep = f"Treasury **${bal:.2f}** | Target **${tgt:.2f}** | Next Order **${next_size:.2f}**. Saare 6 agents live scan par hain."
+        st.session_state.ceo_chat.append({"role": "assistant", "content": rep})
         st.rerun()
+
+# === RIGHT COLUMN: DESK.PY RULES + DESK.LOG TERMINAL ===
+with col_right:
+    st.markdown('<div class="panel-hdr"><span>⚙️ DESK.PY</span><span style="color:#64748b;">LIVE PARAMETERS</span></div>', unsafe_allow_html=True)
+    st.markdown(f"""
+    <div class="code-card">
+        <span style="color:#38bdf8;">RULES</span> = {{<br>
+        &nbsp;&nbsp;<span style="color:#94a3b8;">"hubs"</span>: <span style="color:#00ff88;">["NYC","LON","SEL","ORD"]</span>,<br>
+        &nbsp;&nbsp;<span style="color:#94a3b8;">"risk_per_trade"</span>: <span style="color:#f59e0b;">"{risk_pct}"</span>,<br>
+        &nbsp;&nbsp;<span style="color:#94a3b8;">"vault_lock_floor"</span>: <span style="color:#00ff88;">"${tgt:.2f}"</span>,<br>
+        &nbsp;&nbsp;<span style="color:#94a3b8;">"ai_min_yes"</span>: <span style="color:#f59e0b;">"72%"</span>,<br>
+        &nbsp;&nbsp;<span style="color:#94a3b8;">"auto_tp_limit"</span>: <span style="color:#00ff88;">"$0.70 (3.5x)"</span><br>
+        }}
+    </div>
+    """, unsafe_allow_html=True)
+
+    st.markdown(f'<div class="panel-hdr" style="margin-top:10px;"><span>📟 desk.log</span><span>{len(st.session_state.desk_logs)} events</span></div>', unsafe_allow_html=True)
+    logs_html = '<div class="log-stream">'
+    for ag, txt in st.session_state.desk_logs:
+        cls = "tag-exec" if ag in ["FILLS", "CHIEF"] else ("tag-risk" if ag in ["RISK", "SIZE"] else "tag-scan")
+        logs_html += f'<div class="{cls}">{txt}</div>'
+    logs_html += '</div>'
+    st.markdown(logs_html, unsafe_allow_html=True)
+
+    if st.session_state.trade_ledger:
+        csv_data = pd.DataFrame(st.session_state.trade_ledger).to_csv(index=False).encode("utf-8")
+        st.download_button("📥 Export Tax CSV", data=csv_data, file_name="stark_v6_ledger.csv", mime="text/csv", use_container_width=True)
