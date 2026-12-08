@@ -46,27 +46,20 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
 
-# --- POLYMARKET CLOB V2 DEPOSIT WALLET CLIENT (POLY_1271 / signature_type=3) ---
+# --- POLYMARKET CLOB V2 GNOSIS SAFE PROXY CLIENT (signature_type=2) ---
 clob_client = None
 if POLY_PRIVATE_KEY and POLY_FUNDER:
     try:
-        temp_client = ClobClient(
-            host="https://clob.polymarket.com",
-            key=POLY_PRIVATE_KEY,
-            chain_id=137,
-            signature_type=3,
-            funder=POLY_FUNDER
-        )
-        creds = temp_client.create_or_derive_api_key()
         clob_client = ClobClient(
             host="https://clob.polymarket.com",
             key=POLY_PRIVATE_KEY,
             chain_id=137,
-            creds=creds,
-            signature_type=3,
+            signature_type=2,
             funder=POLY_FUNDER
         )
-        add_log("SYSTEM", f"Polymarket CLOB V2 Deposit Wallet Engine authenticated (Funder: {POLY_FUNDER[:10]}...).")
+        creds = clob_client.create_or_derive_api_key()
+        clob_client.set_api_creds(creds)
+        add_log("SYSTEM", f"Polymarket CLOB V2 Safe Proxy authenticated (Signer: {clob_client.get_address()[:10]}... | Funder: {POLY_FUNDER[:10]}...).")
     except Exception as e:
         add_log("ERROR", f"CLOB Init failed: {str(e)}")
 elif not POLY_FUNDER:
