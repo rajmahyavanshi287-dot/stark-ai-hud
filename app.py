@@ -60,7 +60,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Good day, Boss. Stark AI 6-Agent Neural Brain live hai. Aap mujhe koi bhi target, risk mode, ya status report order de sakte hain."
+            "text": "Good day, Boss. Stark AI v8.0 Geometric Neural Core aur Live Trade Ledger active hain. Aap koi bhi target ya execution order de sakte hain."
         }
     ],
     "monthly_report_ready": False,
@@ -117,6 +117,41 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
             return getattr(secure_client, submit_fn_name)(signed)
 
     raise RuntimeError("No order submission method found on SecureClient")
+
+# --- SYNC LIVE WALLET POSITIONS FROM POLYMARKET DATA API ---
+def sync_wallet_positions():
+    if not POLY_FUNDER:
+        return
+    try:
+        resp = requests.get(
+            f"https://data-api.polymarket.com/positions?user={POLY_FUNDER}&sizeThreshold=0.1",
+            timeout=10
+        )
+        if resp.status_code == 200:
+            existing_ids = {p["token_id"] for p in STATE["active_positions"]}
+            for item in resp.json():
+                asset_id = str(item.get("asset", ""))
+                size = float(item.get("size", 0))
+                if not asset_id or size <= 0 or asset_id in existing_ids:
+                    continue
+                avg_price = float(item.get("avgPrice", 0.15))
+                cur_price = float(item.get("curPrice", avg_price))
+                title = item.get("title", "Polymarket Position")[:46]
+                stake = round(size * avg_price, 2)
+                pnl = round((cur_price - avg_price) * size, 2)
+                STATE["active_positions"].append({
+                    "token_id": asset_id,
+                    "market": title,
+                    "entry_price": round(avg_price, 2),
+                    "current_price": round(cur_price, 2),
+                    "shares": round(size, 2),
+                    "stake": stake,
+                    "target": STATE["auto_tp_price"],
+                    "unrealized_pnl": pnl
+                })
+                existing_ids.add(asset_id)
+    except Exception:
+        pass
 
 # --- SUB-AGENT 1: SCAN (Strict Weather Crawler) ---
 def agent_scan_weather_markets():
@@ -318,8 +353,9 @@ Last month ki CEO Accountability & Self-Evolution report taiyar hai:
 
 # --- 24/7 AUTONOMOUS 6-AGENT ORCHESTRATOR LOOP ---
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v7.5 (6-Agent Neural Brain) booted on Railway.")
-    bought_tokens = set()
+    add_log("CHIEF", "Stark AI v8.0 Geometric Neural Core booted on Railway.")
+    sync_wallet_positions()
+    bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
 
     while True:
@@ -332,7 +368,6 @@ def stark_ai_worker():
 
         if STATE["status"] == "ACTIVE" and secure_client and LIVE_TRADING:
             try:
-                # Refresh METAR + Multi-Model Weather every 10 minutes
                 if time.time() - last_weather_sync > 600:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
@@ -412,42 +447,52 @@ def stark_ai_worker():
 
         time.sleep(30)
 
-# --- FUTURISTIC NEURAL DESK + OWNER <-> CEO CHAT UI ---
+# --- ANIMATED GEOMETRIC NEURAL DESK + OPEN/CLOSED TABLES + CEO CHAT UI ---
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v7.5 — 6-Agent Neural Weather Desk</title>
+  <title>STARK AI v8.0 — Geometric 6-Agent Weather Desk</title>
   <style>
-    body { background:#040812; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
+    body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
-    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; }
+    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; box-shadow:0 0 10px rgba(52,211,153,0.3); }
     .kpis { display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-top:14px; }
-    .kpi { background:#0b1222; border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
+    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
     .kpi small { color:#94a3b8; font-size:11px; display:block; }
     .kpi strong { font-size:18px; color:#f8fafc; }
-    .main-grid { display:grid; grid-template-columns: 1fr 1.25fr 1fr; gap:14px; margin-top:14px; }
-    .card { background:#0b1222; border:1px solid #1e293b; border-radius:8px; padding:14px; }
-    h3 { margin-top:0; color:#38bdf8; font-size:13px; letter-spacing:1px; border-bottom:1px solid #1e293b; padding-bottom:8px; }
+    .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
+    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; box-shadow:inset 0 0 24px rgba(15,23,42,0.8); }
+    h3 { margin-top:0; color:#38bdf8; font-size:12.5px; letter-spacing:1.2px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
     table { width:100%; border-collapse:collapse; font-size:11.5px; }
     th, td { text-align:left; padding:7px 6px; border-bottom:1px solid #1e293b; }
-    th { color:#94a3b8; }
-    .pos { color:#34d399; } .neg { color:#f87171; }
+    th { color:#94a3b8; font-size:10.5px; text-transform:uppercase; }
+    .pos { color:#34d399; font-weight:bold; } .neg { color:#f87171; font-weight:bold; }
+    .pill-open { background:#064e3b; color:#34d399; padding:2px 6px; border-radius:3px; font-size:10px; }
+    .pill-closed { background:#1e293b; color:#94a3b8; padding:2px 6px; border-radius:3px; font-size:10px; }
     button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
     button:hover { background:#0369a1; }
-    .logbox { height:250px; overflow-y:auto; font-size:11px; line-height:1.5; color:#94a3b8; }
-    .chatbox { height:220px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; padding-right:4px; }
+    .logbox { height:185px; overflow-y:auto; font-size:11px; line-height:1.5; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
+    .chatbox { height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; padding-right:4px; }
     .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
     .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; }
     .chat-input { display:flex; gap:6px; }
     .chat-input input { flex:1; background:#040812; border:1px solid #334155; color:#f8fafc; padding:8px; border-radius:4px; font-family:inherit; font-size:12px; }
-    .pulse { animation: pulseAnim 1.5s infinite; }
-    @keyframes pulseAnim { 0% { opacity: 1; } 50% { opacity: 0.45; } 100% { opacity: 1; } }
+
+    /* GEOMETRIC NEURAL ANIMATIONS */
+    .beam { stroke-dasharray: 6 6; animation: flowData 1.2s linear infinite; }
+    @keyframes flowData { to { stroke-dashoffset: -24; } }
+    .orbit-spin { transform-origin: 160px 155px; animation: spinSlow 24s linear infinite; }
+    @keyframes spinSlow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+    .core-breathe { transform-origin: 160px 155px; animation: breathe 2.4s ease-in-out infinite; }
+    @keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
+    .active-ring { stroke: #34d399; stroke-width: 3; fill: none; animation: radarPulse 1.3s ease-out infinite; }
+    @keyframes radarPulse { 0% { opacity: 1; } 100% { opacity: 0.15; } }
   </style>
 </head>
 <body>
   <div class="topbar">
-    <div><strong>STARK AI // 6-AGENT NEURAL WEATHER DESK v7.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // GEOMETRIC 6-AGENT NEURAL DESK v8.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
@@ -462,38 +507,89 @@ DASHBOARD_HTML = """
   </div>
 
   <div class="main-grid">
-    <!-- LEFT: 6-AGENT NEURAL HUB -->
+    <!-- LEFT: ANIMATED GEOMETRIC 6-AGENT NEURAL TOPOLOGY -->
     <div class="card">
-      <h3>🧠 6-AGENT NEURAL CORE</h3>
-      <svg viewBox="0 0 300 250" width="100%" height="235">
-        <line x1="150" y1="125" x2="60" y2="45" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
-        <line x1="150" y1="125" x2="240" y2="45" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
-        <line x1="150" y1="125" x2="40" y2="125" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
-        <line x1="150" y1="125" x2="260" y2="125" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
-        <line x1="150" y1="125" x2="60" y2="205" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
-        <line x1="150" y1="125" x2="240" y2="205" stroke="#38bdf8" stroke-width="1.5" stroke-dasharray="4"/>
+      <h3>⬡ GEOMETRIC 6-AGENT NEURAL CORE</h3>
+      <svg viewBox="0 0 320 310" width="100%" height="295">
+        <defs>
+          <filter id="glow">
+            <feGaussianBlur stdDeviation="2.5" result="coloredBlur"/>
+            <feMerge><feMergeNode in="coloredBlur"/><feMergeNode in="SourceGraphic"/></feMerge>
+          </filter>
+        </defs>
 
-        <g id="node-SCAN"><circle cx="60" cy="45" r="24" fill="#0f172a" stroke="#38bdf8" stroke-width="2"/><text x="60" y="49" fill="#38bdf8" font-size="10" text-anchor="middle" font-weight="bold">SCAN</text></g>
-        <g id="node-MODELS"><circle cx="240" cy="45" r="24" fill="#0f172a" stroke="#a855f7" stroke-width="2"/><text x="240" y="49" fill="#a855f7" font-size="10" text-anchor="middle" font-weight="bold">MODELS</text></g>
-        <g id="node-METAR"><circle cx="40" cy="125" r="24" fill="#0f172a" stroke="#f59e0b" stroke-width="2"/><text x="40" y="129" fill="#f59e0b" font-size="10" text-anchor="middle" font-weight="bold">METAR</text></g>
-        <g id="node-RISK"><circle cx="260" cy="125" r="24" fill="#0f172a" stroke="#ef4444" stroke-width="2"/><text x="260" y="129" fill="#ef4444" font-size="10" text-anchor="middle" font-weight="bold">RISK</text></g>
-        <g id="node-SIZE"><circle cx="60" cy="205" r="24" fill="#0f172a" stroke="#10b981" stroke-width="2"/><text x="60" y="209" fill="#10b981" font-size="10" text-anchor="middle" font-weight="bold">SIZE</text></g>
-        <g id="node-FILLS"><circle cx="240" cy="205" r="24" fill="#0f172a" stroke="#22c55e" stroke-width="2"/><text x="240" y="209" fill="#22c55e" font-size="10" text-anchor="middle" font-weight="bold">FILLS</text></g>
+        <!-- Outer Geometric Hexagon Grid -->
+        <polygon points="160,25 272,90 272,220 160,285 48,220 48,90" fill="none" stroke="#1e293b" stroke-width="1.5"/>
+        <polygon points="160,48 252,101 252,209 160,262 68,209 68,101" fill="none" stroke="#0f172a" stroke-width="1"/>
+        <circle cx="160" cy="155" r="88" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 5" class="orbit-spin"/>
 
-        <g id="node-CHIEF"><circle cx="150" cy="125" r="32" fill="#1e293b" stroke="#f8fafc" stroke-width="2.5"/><text x="150" y="122" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="150" y="135" fill="#34d399" font-size="9" text-anchor="middle">CEO CORE</text></g>
+        <!-- Animated Data Beams (Sub-Agents <-> CHIEF Core) -->
+        <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8" class="beam"/>
+        <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8" class="beam"/>
+        <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8" class="beam"/>
+        <line x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="1.8" class="beam"/>
+        <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8" class="beam"/>
+        <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8" class="beam"/>
+
+        <!-- 6 Geometric Sub-Agent Hexagon/Diamond Nodes -->
+        <!-- 1. SCAN (Top) -->
+        <g id="node-SCAN" filter="url(#glow)">
+          <polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/>
+          <text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text>
+        </g>
+        <!-- 2. MODELS (Top-Right) -->
+        <g id="node-MODELS" filter="url(#glow)">
+          <polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/>
+          <text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text>
+        </g>
+        <!-- 3. RISK (Bottom-Right) -->
+        <g id="node-RISK" filter="url(#glow)">
+          <polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/>
+          <text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text>
+        </g>
+        <!-- 4. FILLS (Bottom) -->
+        <g id="node-FILLS" filter="url(#glow)">
+          <polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/>
+          <text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text>
+        </g>
+        <!-- 5. SIZE (Bottom-Left) -->
+        <g id="node-SIZE" filter="url(#glow)">
+          <polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/>
+          <text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text>
+        </g>
+        <!-- 6. METAR (Top-Left) -->
+        <g id="node-METAR" filter="url(#glow)">
+          <polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/>
+          <text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text>
+        </g>
+
+        <!-- Center Geometric CHIEF CEO Core -->
+        <g id="node-CHIEF" class="core-breathe" filter="url(#glow)">
+          <polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/>
+          <text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text>
+          <text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text>
+        </g>
       </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center;">Active Agent: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong></div>
+      <div style="font-size:11.5px; color:#94a3b8; text-align:center; background:#040812; padding:6px; border-radius:4px; border:1px solid #1e293b;">
+        LIVE ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
+      </div>
     </div>
 
-    <!-- CENTER: ACTIVE POSITIONS & TERMINAL LOGS -->
+    <!-- CENTER: ACTIVE POSITIONS TABLE + CLOSED TRADES TABLE + TERMINAL -->
     <div class="card">
-      <h3>🟢 ACTIVE WEATHER POSITIONS</h3>
+      <h3>🟢 ACTIVE OPEN POSITIONS (<span id="openCount">0</span>)</h3>
       <table>
-        <thead><tr><th>Market</th><th>Entry</th><th>Now</th><th>TP</th><th>PnL</th></tr></thead>
-        <tbody id="activeTable"><tr><td colspan="5">Scanning strict weather brackets...</td></tr></tbody>
+        <thead><tr><th>Status</th><th>Market</th><th>Entry</th><th>Now</th><th>TP</th><th>Live PnL</th></tr></thead>
+        <tbody id="activeTable"><tr><td colspan="6">Scanning strict weather brackets...</td></tr></tbody>
       </table>
 
-      <h3 style="margin-top:16px;">🖥️ LIVE NEURAL TERMINAL</h3>
+      <h3 style="margin-top:16px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
+      <table>
+        <thead><tr><th>Status</th><th>Market</th><th>Entry → Exit</th><th>Stake</th><th>Realized PnL</th></tr></thead>
+        <tbody id="closedTable"><tr><td colspan="5">No closed trades yet.</td></tr></tbody>
+      </table>
+
+      <h3 style="margin-top:16px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
       <div class="logbox" id="logs"></div>
     </div>
 
@@ -518,30 +614,51 @@ async function refresh() {
   document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
   document.getElementById('ceoMode').innerText = d.vault_locked ? '🔒 VAULT LOCKED' : d.ceo_mode;
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
+  document.getElementById('openCount').innerText = d.active_positions.length;
+  document.getElementById('closedCount').innerText = d.closed_trades.length;
 
   ['SCAN','MODELS','METAR','RISK','SIZE','FILLS','CHIEF'].forEach(ag => {
     const el = document.getElementById('node-' + ag);
     if (el) {
-      if (ag === d.active_agent) el.classList.add('pulse');
-      else el.classList.remove('pulse');
+      const poly = el.querySelector('polygon');
+      if (poly) {
+        if (ag === d.active_agent) {
+          poly.setAttribute('stroke', '#34d399');
+          poly.setAttribute('stroke-width', '3.5');
+        } else if (ag === 'CHIEF') {
+          poly.setAttribute('stroke', '#f8fafc');
+          poly.setAttribute('stroke-width', '2.5');
+        }
+      }
     }
   });
 
   const ab = document.getElementById('activeTable');
   ab.innerHTML = d.active_positions.length ? d.active_positions.map(p => `
     <tr>
+      <td><span class="pill-open">OPEN</span></td>
       <td>${p.market}</td>
       <td>$${p.entry_price.toFixed(2)}</td>
       <td>$${p.current_price.toFixed(2)}</td>
       <td>$${p.target.toFixed(2)}</td>
       <td class="${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="5">Scanning strict weather brackets...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6">Scanning strict weather brackets...</td></tr>';
+
+  const cb = document.getElementById('closedTable');
+  cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
+    <tr>
+      <td><span class="pill-closed">CLOSED</span></td>
+      <td>${t.market}</td>
+      <td>$${t.entry.toFixed(2)} → $${t.exit.toFixed(2)}</td>
+      <td>$${t.stake.toFixed(2)}</td>
+      <td class="${t.pnl >= 0 ? 'pos' : 'neg'}">$${t.pnl.toFixed(2)}</td>
+    </tr>`).join('') : '<tr><td colspan="5">No closed trades yet.</td></tr>';
 
   document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
 
-  const cb = document.getElementById('chatbox');
-  cb.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
-  cb.scrollTop = cb.scrollHeight;
+  const chatEl = document.getElementById('chatbox');
+  chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
+  chatEl.scrollTop = chatEl.scrollHeight;
 }
 
 async function sendCeoCmd() {
@@ -614,8 +731,8 @@ def api_ceo_chat():
     else:
         reply = (
             f"Status Report, Boss: Treasury **${STATE['treasury_pusd']:.2f}** | "
-            f"Target **${STATE['target_floor']:.2f}** | Active Weather Trades: **{len(STATE['active_positions'])}** | "
-            f"Mode: **{STATE['ceo_mode']}**."
+            f"Target **${STATE['target_floor']:.2f}** | Open Trades: **{len(STATE['active_positions'])}** | "
+            f"Closed Trades: **{len(STATE['closed_trades'])}** | Mode: **{STATE['ceo_mode']}**."
         )
 
     STATE["ceo_chat"].append({"role": "ceo", "text": reply})
