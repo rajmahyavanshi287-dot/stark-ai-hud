@@ -1,4 +1,5 @@
 import os
+import json
 import time
 import threading
 import smtplib
@@ -204,12 +205,16 @@ def stark_ai_worker():
                         timeout=10
                     )
                     if resp.status_code == 200:
+                        scanned_count = 0
                         for m in resp.json():
                             question = m.get("question", "")
-                            tokens = m.get("clobTokenIds", [])
-                            prices = m.get("outcomePrices", [])
+                            raw_tokens = m.get("clobTokenIds", "[]")
+                            raw_prices = m.get("outcomePrices", "[]")
+                            tokens = json.loads(raw_tokens) if isinstance(raw_tokens, str) else raw_tokens
+                            prices = json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
                             if not tokens or not prices:
                                 continue
+                            scanned_count += 1
                             yes_price = float(prices[0])
                             if 0.08 <= yes_price <= STATE["max_entry_price"]:
                                 stake = min(5.0, round(STATE["treasury_pusd"] * 0.12, 2))
@@ -235,6 +240,7 @@ def stark_ai_worker():
                                 })
                                 add_log("SNIPER", f"Executed BUY {shares} shares @ ${yes_price:.2f} on {question[:36]}")
                                 break
+                        add_log("SCANNER", f"Scanned {scanned_count} live weather markets cleanly.")
             except Exception as e:
                 add_log("SCANNER", f"Cycle check: {str(e)[:80]}")
 
