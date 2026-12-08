@@ -75,7 +75,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Good day, Boss. Stark AI v9.2 live hai—ab wallet balance, open limit orders, aur weather execution filters tuned hain."
+            "text": "Good day, Boss. Stark AI v9.3 live hai—wallet balance, open limit orders, weather execution filters, aur Gemini CEO brain sab active hain."
         }
     ],
     "monthly_report_ready": False,
@@ -265,10 +265,15 @@ def call_gemini_brain(system_prompt, contents, max_tokens=450):
     if not GEMINI_API_KEY:
         return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
     last_err = ""
+    headers = {
+        "Content-Type": "application/json",
+        "x-goog-api-key": GEMINI_API_KEY
+    }
     for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash"):
         try:
             resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}",
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers=headers,
                 json={
                     "systemInstruction": {"parts": [{"text": system_prompt}]},
                     "contents": contents,
@@ -510,7 +515,7 @@ def generate_ceo_accountability_report(send_mail=True):
     return report
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.2 (Live Wallet + Open Orders + Smart Weather Sniper) booted.")
+    add_log("CHIEF", "Stark AI v9.3 (Live Wallet + Open Orders + Smart Weather Sniper) booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -604,7 +609,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.2 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.3 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -641,7 +646,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.3</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
