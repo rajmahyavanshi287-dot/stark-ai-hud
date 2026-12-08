@@ -32,8 +32,8 @@ POLYGON_RPCS = [
 ]
 
 COLLATERAL_CONTRACTS = [
-    "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174",  # USDC.e (Polymarket Collateral)
-    "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359",  # Native USDC
+    ("USDC.e", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"),
+    ("USDC", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
 ]
 
 WEATHER_KEYWORDS = (
@@ -66,6 +66,7 @@ STATE = {
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
     "linked_wallets": [],
+    "diagnostic_note": "Initializing...",
     "owner_ideas": [],
     "lessons_learned": [],
     "metar_snapshot": {},
@@ -76,12 +77,9 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Good day, Boss. Stark AI v9.4 live hai—ab Proxy + Signer dono wallets, CLOB collateral, open orders, aur Gemini CEO brain ek saath sync hain."
+            "text": "Boss, Stark AI v9.5 Diagnostic + Live Sync active hai. Ab koi bhi wallet ya API error chhupega nahi—seedha terminal aur chat mein dikhega."
         }
-    ],
-    "monthly_report_ready": False,
-    "last_report_month": "",
-    "latest_ceo_report": {}
+    ]
 }
 
 def add_log(agent, msg):
@@ -104,15 +102,15 @@ def get_all_candidate_wallets():
             val = getattr(secure_client, attr, None)
             if isinstance(val, str) and val.startswith("0x") and len(val) == 42:
                 wallets.add(val)
-    # Also resolve Polymarket proxy profile address via Gamma public profile API
     for w in list(wallets):
         try:
             r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=6)
             if r.status_code == 200:
                 pdata = r.json()
-                proxy = pdata.get("proxyWallet") or pdata.get("address")
-                if isinstance(proxy, str) and proxy.startswith("0x") and len(proxy) == 42:
-                    wallets.add(proxy)
+                for key in ("proxyWallet", "address", "baseAddress"):
+                    addr = pdata.get(key)
+                    if isinstance(addr, str) and addr.startswith("0x") and len(addr) == 42:
+                        wallets.add(addr)
         except Exception:
             pass
     STATE["linked_wallets"] = list(wallets)
@@ -125,23 +123,26 @@ if POLY_PRIVATE_KEY and POLY_FUNDER:
             wallet=POLY_FUNDER
         )
         found = get_all_candidate_wallets()
-        add_log("CHIEF", f"Wallets linked ({len(found)}): {', '.join(w[:10]+'...' for w in found)}")
+        add_log("CHIEF", f"SecureClient OK | Wallets: {', '.join(w[:10]+'...' for w in found)}")
     except Exception as e:
-        add_log("RISK", f"SecureClient Init failed: {str(e)}")
+        add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
+else:
+    add_log("RISK", f"ENV CHECK: POLY_PRIVATE_KEY={'SET' if POLY_PRIVATE_KEY else 'MISSING'} | POLY_FUNDER={'SET' if POLY_FUNDER else 'MISSING'}")
 
 def sync_live_wallet_balance():
     wallets = get_all_candidate_wallets()
     if not wallets:
+        STATE["diagnostic_note"] = "No 0x wallet address found in POLY_FUNDER_ADDRESS"
         return
 
     total_onchain_usd = 0.0
     fetched_any = False
+    details = []
 
-    # 1. Check Polygon ERC-20 (USDC.e + Native USDC) across all linked wallets
     for w in wallets:
         clean_addr = w[2:].lower().zfill(64)
         call_data = "0x70a08231" + clean_addr
-        for token_addr in COLLATERAL_CONTRACTS:
+        for sym, token_addr in COLLATERAL_CONTRACTS:
             for rpc in POLYGON_RPCS:
                 try:
                     r = requests.post(
@@ -157,13 +158,15 @@ def sync_live_wallet_balance():
                     if r.status_code == 200 and "result" in r.json():
                         hex_val = r.json()["result"]
                         if hex_val and hex_val != "0x":
-                            total_onchain_usd += int(hex_val, 16) / 1_000_000.0
+                            bal = int(hex_val, 16) / 1_000_000.0
+                            total_onchain_usd += bal
                             fetched_any = True
+                            if bal > 0:
+                                details.append(f"{w[:8]}.. {sym}=${bal:.2f}")
                             break
                 except Exception:
                     continue
 
-    # 2. Also check Polymarket CLOB internal collateral balance if available
     clob_usd = 0.0
     if secure_client:
         for fn_name in ("get_balance", "get_collateral_balance", "get_balance_allowance"):
@@ -174,19 +177,22 @@ def sync_live_wallet_balance():
                         raw_b = float(res["balance"])
                         clob_usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
                         fetched_any = True
+                        details.append(f"CLOB=${clob_usd:.2f}")
                         break
                     elif isinstance(res, (int, float, Decimal)):
                         val = float(res)
                         clob_usd = val / 1_000_000.0 if val > 10000 else val
                         fetched_any = True
+                        details.append(f"CLOB=${clob_usd:.2f}")
                         break
-                except Exception:
-                    continue
+                except Exception as e:
+                    details.append(f"{fn_name}_err:{str(e)[:30]}")
 
     best_free = max(total_onchain_usd, clob_usd)
     if fetched_any:
         STATE["treasury_pusd"] = round(best_free, 2)
         STATE["balance_synced"] = True
+    STATE["diagnostic_note"] = f"Wallets={len(wallets)} | " + (", ".join(details) if details else "Zero ERC20/CLOB cash found on checked addresses")
 
 def sync_wallet_positions_and_history():
     wallets = get_all_candidate_wallets()
@@ -197,11 +203,23 @@ def sync_wallet_positions_and_history():
     seen_tokens = set()
     pos_value_sum = 0.0
 
-    # 1. Filled Active Positions across all linked wallets (Signer + Proxy)
     for w in wallets:
+        # Check Polymarket total portfolio value endpoint
+        try:
+            v_resp = requests.get(f"https://data-api.polymarket.com/value?user={w}", timeout=8)
+            if v_resp.status_code == 200:
+                v_data = v_resp.json()
+                if isinstance(v_data, list) and v_data:
+                    val = float(v_data[0].get("value", 0))
+                    if val > pos_value_sum:
+                        pos_value_sum = val
+        except Exception:
+            pass
+
+        # Active open positions
         try:
             resp = requests.get(
-                f"https://data-api.polymarket.com/positions?user={w}&sizeThreshold=0.01",
+                f"https://data-api.polymarket.com/positions?user={w}&sizeThreshold=0.001",
                 timeout=10
             )
             if resp.status_code == 200:
@@ -216,7 +234,7 @@ def sync_wallet_positions_and_history():
                     stake = round(size * avg_price, 2)
                     cur_val = round(size * cur_price, 2)
                     pnl = round((cur_price - avg_price) * size, 2)
-                    pos_value_sum += cur_val
+                    pos_value_sum = max(pos_value_sum, cur_val)
                     combined_active.append({
                         "token_id": asset_id,
                         "status_tag": "FILLED",
@@ -229,20 +247,14 @@ def sync_wallet_positions_and_history():
                         "unrealized_pnl": pnl
                     })
                     seen_tokens.add(asset_id)
-        except Exception:
-            pass
+        except Exception as e:
+            add_log("RISK", f"Positions API err ({w[:8]}): {str(e)[:60]}")
 
-    # 2. Unfilled Open Limit Orders from Polymarket CLOB
+    # Unfilled Open Limit Orders from CLOB
     if secure_client and hasattr(secure_client, "get_orders"):
         try:
             raw_orders = secure_client.get_orders()
-            if isinstance(raw_orders, dict):
-                open_orders = raw_orders.get("data", []) or raw_orders.get("orders", [])
-            elif isinstance(raw_orders, list):
-                open_orders = raw_orders
-            else:
-                open_orders = []
-
+            open_orders = raw_orders.get("data", []) if isinstance(raw_orders, dict) else (raw_orders if isinstance(raw_orders, list) else [])
             for o in open_orders:
                 oid = str(getattr(o, "asset_id", "") or (o.get("asset_id") if isinstance(o, dict) else ""))
                 if not oid or oid in seen_tokens:
@@ -264,13 +276,13 @@ def sync_wallet_positions_and_history():
                         "unrealized_pnl": 0.0
                     })
                     seen_tokens.add(oid)
-        except Exception:
-            pass
+        except Exception as e:
+            add_log("RISK", f"CLOB get_orders err: {str(e)[:60]}")
 
     STATE["active_positions"] = combined_active
     STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
 
-    # 3. Closed / Settled Trades across all linked wallets
+    # Closed / Activity History
     for w in wallets:
         try:
             c_resp = requests.get(
@@ -288,7 +300,7 @@ def sync_wallet_positions_and_history():
                     exit_p = round(float(item.get("curPrice", 0.0)), 2)
                     pnl = round(float(item.get("realizedPnl", 0.0)), 2)
                     stake = round(float(item.get("totalBought", 0.0)), 2)
-                    trade_rec = {
+                    STATE["closed_trades"].append({
                         "timestamp": ts,
                         "market": title,
                         "entry": avg_p,
@@ -296,92 +308,61 @@ def sync_wallet_positions_and_history():
                         "stake": stake,
                         "pnl": pnl,
                         "loss_reason": ""
-                    }
-                    STATE["closed_trades"].append(trade_rec)
+                    })
                     existing_keys.add((title, ts))
-                    if pnl < 0:
-                        run_loss_post_mortem(trade_rec)
         except Exception:
             pass
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     price_dec = Decimal(str(round(price_float, 2)))
     size_dec = Decimal(str(round(size_float, 2)))
-
     if hasattr(secure_client, "place_limit_order"):
-        return secure_client.place_limit_order(
-            asset_id=asset_id,
-            side=side_str,
-            price=price_dec,
-            size=size_dec
-        )
-
-    signed = secure_client.create_limit_order(
-        asset_id=asset_id,
-        side=side_str,
-        price=price_dec,
-        size=size_dec
-    )
-    for submit_fn_name in ("submit_order", "post_order", "send_order"):
-        if hasattr(secure_client, submit_fn_name):
-            return getattr(secure_client, submit_fn_name)(signed)
-
+        return secure_client.place_limit_order(asset_id=asset_id, side=side_str, price=price_dec, size=size_dec)
+    signed = secure_client.create_limit_order(asset_id=asset_id, side=side_str, price=price_dec, size=size_dec)
+    for fn in ("submit_order", "post_order", "send_order"):
+        if hasattr(secure_client, fn):
+            return getattr(secure_client, fn)(signed)
     raise RuntimeError("No order submission method found on SecureClient")
 
 def call_gemini_brain(system_prompt, contents, max_tokens=450):
     if not GEMINI_API_KEY:
-        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
+        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai. Google AI Studio (aistudio.google.com/apikey) se AIzaSy... key bana kar save karein."
     last_err = ""
-    headers = {
-        "Content-Type": "application/json",
-        "x-goog-api-key": GEMINI_API_KEY
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.5, "maxOutputTokens": max_tokens}
     }
-    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview", "gemini-2.5-flash"):
+    for model_name in ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash"):
+        # Try 1: x-goog-api-key header
         try:
             resp = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers=headers,
-                json={
-                    "systemInstruction": {"parts": [{"text": system_prompt}]},
-                    "contents": contents,
-                    "generationConfig": {"temperature": 0.5, "maxOutputTokens": max_tokens}
-                },
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=payload,
                 timeout=15
             )
             if resp.status_code == 200:
                 return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:140]}"
+            last_err = f"{model_name} (header) -> {resp.status_code}: {resp.text[:140]}"
         except Exception as e:
             last_err = f"{model_name} -> {str(e)[:100]}"
-    return f"Gemini Error: {last_err}"
 
-def run_loss_post_mortem(trade_rec):
-    add_log("CHIEF", f"LOSS DETECTED on '{trade_rec['market']}' (${trade_rec['pnl']}). Running Self-Evolution...")
-    old_conf = STATE["min_confidence"]
-    old_cap = STATE["max_entry_price"]
-    if STATE["min_confidence"] < 0.82:
-        STATE["min_confidence"] = round(STATE["min_confidence"] + 0.02, 2)
-    if STATE["max_entry_price"] > 0.25:
-        STATE["max_entry_price"] = round(STATE["max_entry_price"] - 0.02, 2)
+        # Try 2: ?key= query parameter
+        try:
+            resp2 = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}",
+                headers={"Content-Type": "application/json"},
+                json=payload,
+                timeout=15
+            )
+            if resp2.status_code == 200:
+                return resp2.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            last_err = f"{model_name} (query) -> {resp2.status_code}: {resp2.text[:140]}"
+        except Exception as e:
+            last_err = f"{model_name} -> {str(e)[:100]}"
 
-    diagnosis = (
-        f"Entry @ ${trade_rec['entry']} settled at ${trade_rec['exit']} (PnL: ${trade_rec['pnl']}). "
-        f"Upgraded min_confidence {int(old_conf*100)}%->{int(STATE['min_confidence']*100)}% & max_entry ${old_cap:.2f}->${STATE['max_entry_price']:.2f}."
-    )
-    ai_audit = call_gemini_brain(
-        "You are CHIEF, self-evolving CEO of a Polymarket weather desk. Diagnose this loss in 2 concise Hinglish sentences and state the rule upgrade applied.",
-        [{"role": "user", "parts": [{"text": f"Lost Trade: {json.dumps(trade_rec)} | Upgrade: {diagnosis}"}]}],
-        max_tokens=180
-    )
-    final_lesson = ai_audit if (ai_audit and not ai_audit.startswith("Gemini Error:")) else diagnosis
-    trade_rec["loss_reason"] = final_lesson
-    STATE["lessons_learned"].insert(0, {
-        "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "market": trade_rec["market"],
-        "pnl": trade_rec["pnl"],
-        "lesson": final_lesson
-    })
-    STATE["lessons_learned"] = STATE["lessons_learned"][:15]
+    return f"Gemini API Error: {last_err}"
 
 def ask_chief_ceo_brain(user_msg):
     cmd = user_msg.lower()
@@ -391,49 +372,30 @@ def ask_chief_ceo_brain(user_msg):
     if "target" in cmd and nums:
         new_t = float(nums[0])
         STATE["target_floor"] = new_t
-        STATE["vault_locked"] = STATE["treasury_pusd"] >= new_t
         action_notes.append(f"Target Floor updated to ${new_t:.2f}")
     if "aggressive" in cmd or "sprint" in cmd:
         STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
-        action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT (25% Quarter-Kelly)")
+        action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
     elif "conservative" in cmd or "safe mode" in cmd:
         STATE["ceo_mode"] = "SPRINT_COMPOUND"
-        action_notes.append("CEO Mode set to SPRINT_COMPOUND (15% conservative)")
-    if "vault lock" in cmd or "lock profit" in cmd:
-        STATE["vault_locked"] = True
-        STATE["vault_locked_pusd"] = STATE["treasury_pusd"]
-        action_notes.append(f"Vault-Lock engaged at ${STATE['vault_locked_pusd']:.2f}")
+        action_notes.append("CEO Mode set to SPRINT_COMPOUND")
     if "pause" in cmd or "trading band" in cmd:
         STATE["status"] = "PAUSED"
         action_notes.append("System status set to PAUSED")
     elif "resume" in cmd or "trading chalu" in cmd:
         STATE["status"] = "ACTIVE"
         action_notes.append("System status set to ACTIVE")
-    if "idea" in cmd or "strategy" in cmd or "rule" in cmd:
-        STATE["owner_ideas"].insert(0, user_msg[:140])
-        STATE["owner_ideas"] = STATE["owner_ideas"][:10]
-        action_notes.append("Owner strategy idea saved")
 
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "linked_wallets": STATE["linked_wallets"],
+        "wallet_diagnostic": STATE["diagnostic_note"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
-        "total_account_equity_usd": round(STATE["treasury_pusd"] + STATE["portfolio_value_usd"], 2),
         "target_floor_usd": STATE["target_floor"],
-        "risk_rules": {
-            "min_confidence": STATE["min_confidence"],
-            "min_ev": STATE["min_ev"],
-            "max_entry_price": STATE["max_entry_price"],
-            "auto_tp_price": STATE["auto_tp_price"]
-        },
-        "owner_saved_ideas": STATE["owner_ideas"],
-        "self_evolution_lessons_learned": STATE["lessons_learned"][:5],
         "active_positions": STATE["active_positions"],
         "closed_trades": STATE["closed_trades"][:8],
-        "live_airport_metar": STATE["metar_snapshot"],
-        "weather_model_consensus": STATE["model_consensus"],
         "recent_system_logs": STATE["logs"][:10],
         "actions_executed_just_now": action_notes
     }
@@ -490,10 +452,7 @@ def agent_update_models_and_metar():
     add_log("METAR", "Fetching live AviationWeather METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
     icaos = ",".join(s["icao"] for s in AIRPORT_STATIONS)
     try:
-        m_resp = requests.get(
-            f"https://aviationweather.gov/api/data/metar?ids={icaos}&format=json",
-            timeout=8
-        )
+        m_resp = requests.get(f"https://aviationweather.gov/api/data/metar?ids={icaos}&format=json", timeout=8)
         if m_resp.status_code == 200:
             for obs in m_resp.json():
                 icao = obs.get("icaoId", "")
@@ -503,7 +462,6 @@ def agent_update_models_and_metar():
     except Exception:
         pass
 
-    add_log("MODELS", "Running multi-model ensemble consensus (ECMWF + GFS + ICON)...")
     for st in AIRPORT_STATIONS:
         try:
             url = (
@@ -563,36 +521,17 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
         return False, 0.0, f"Free bal ${bal:.2f} < stake ${stake:.2f}"
     return True, stake, "Approved"
 
-def generate_ceo_accountability_report(send_mail=True):
-    closed = STATE["closed_trades"]
-    wins = [t for t in closed if t["pnl"] > 0]
-    total_pnl = round(sum(t["pnl"] for t in closed), 2)
-    win_rate = round((len(wins) / len(closed) * 100), 1) if closed else 0.0
-    inr_pnl = round(total_pnl * 93.0, 2)
-    est_tax_inr = round(max(0.0, inr_pnl) * 0.312, 2)
-    report = {
-        "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
-        "target_floor": STATE["target_floor"],
-        "vault_locked_pusd": STATE["vault_locked_pusd"],
-        "total_trades": len(closed),
-        "win_rate": win_rate,
-        "net_pnl_pusd": total_pnl,
-        "net_pnl_inr": inr_pnl,
-        "est_tax_inr": est_tax_inr
-    }
-    STATE["latest_ceo_report"] = report
-    return report
-
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.4 (Proxy+Signer Auto-Sync + CLOB Collateral + Weather Sniper) booted.")
+    add_log("CHIEF", "Stark AI v9.5 Diagnostic & Live Sync booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
+    add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
 
     while True:
         now = datetime.now(timezone.utc)
-        if STATE["status"] == "ACTIVE" and secure_client and LIVE_TRADING:
+        if STATE["status"] == "ACTIVE":
             try:
                 sync_live_wallet_balance()
                 sync_wallet_positions_and_history()
@@ -601,35 +540,9 @@ def stark_ai_worker():
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
-                # SUB-AGENT 6: FILLS — Monitor Active Positions for Auto-TP ($0.72)
-                for pos in list(STATE["active_positions"]):
-                    if pos.get("status_tag") == "OPEN ORDER":
-                        continue
-                    book = public_client.get_order_book(pos["token_id"])
-                    best_bid = max((float(b.price) for b in book.bids), default=pos["current_price"]) if getattr(book, "bids", None) else pos["current_price"]
-                    pos["current_price"] = best_bid
-                    pos["unrealized_pnl"] = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
-
-                    if best_bid >= STATE["auto_tp_price"]:
-                        add_log("FILLS", f"Auto-TP ${STATE['auto_tp_price']:.2f} hit on {pos['market']}! Selling...")
-                        send_polymarket_limit_order(pos["token_id"], "SELL", best_bid, pos["shares"])
-                        realized = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
-                        STATE["closed_trades"].insert(0, {
-                            "timestamp": now.strftime("%Y-%m-%d %H:%M"),
-                            "market": pos["market"],
-                            "entry": pos["entry_price"],
-                            "exit": best_bid,
-                            "stake": pos["stake"],
-                            "pnl": realized,
-                            "loss_reason": ""
-                        })
-                        STATE["active_positions"].remove(pos)
-                        sync_live_wallet_balance()
-
-                # SUB-AGENTS 1 -> 2/3 -> 4 -> 5 -> 6 PIPELINE
                 weather_markets = agent_scan_weather_markets()
                 candidates = 0
-                if len(STATE["active_positions"]) < 5 and STATE["treasury_pusd"] >= 1.5:
+                if secure_client and LIVE_TRADING and len(STATE["active_positions"]) < 5 and STATE["treasury_pusd"] >= 1.5:
                     for m in weather_markets:
                         question = m.get("question", "")
                         raw_tokens = m.get("clobTokenIds", "[]")
@@ -648,27 +561,14 @@ def stark_ai_worker():
                             approved, stake, reason = agent_risk_and_size(yes_price, ai_conf, ev)
                             if not approved:
                                 continue
-
                             shares = max(5.0, round(stake / yes_price, 2))
-                            add_log("FILLS", f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x | {question[:36]}")
+                            add_log("FILLS", f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x")
                             res = send_polymarket_limit_order(token_yes, "BUY", yes_price, shares)
                             bought_tokens.add(token_yes)
-                            STATE["active_positions"].append({
-                                "token_id": token_yes,
-                                "status_tag": "OPEN ORDER",
-                                "market": question[:46],
-                                "entry_price": yes_price,
-                                "current_price": yes_price,
-                                "shares": shares,
-                                "stake": stake,
-                                "target": STATE["auto_tp_price"],
-                                "unrealized_pnl": 0.0
-                            })
-                            sync_live_wallet_balance()
                             add_log("FILLS", f"ORDER PLACED: {str(res)[:60]}")
                             break
 
-                add_log("CHIEF", f"Cycle done: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} | In Trades: ${STATE['portfolio_value_usd']:.2f}")
+                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather | Cash: ${STATE['treasury_pusd']:.2f} | Trades Val: ${STATE['portfolio_value_usd']:.2f} | {STATE['diagnostic_note']}")
             except Exception as e:
                 add_log("RISK", f"Cycle error: {str(e)[:140]}")
 
@@ -678,91 +578,80 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.4 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.5 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
-    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; box-shadow:0 0 10px rgba(52,211,153,0.3); }
+    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; }
     .kpis { display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-top:14px; }
     .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
     .kpi small { color:#94a3b8; font-size:11px; display:block; }
-    .kpi strong { font-size:18px; color:#f8fafc; }
+    .kpi strong { font-size:17px; color:#f8fafc; }
+    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; }
     .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
-    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; box-shadow:inset 0 0 24px rgba(15,23,42,0.8); }
+    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
     h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
     table { width:100%; border-collapse:collapse; font-size:11.5px; }
     th, td { text-align:left; padding:6px 5px; border-bottom:1px solid #1e293b; }
-    th { color:#94a3b8; font-size:10px; text-transform:uppercase; }
+    th { color:#94a3b8; font-size:10px; }
     .pos { color:#34d399; font-weight:bold; } .neg { color:#f87171; font-weight:bold; }
     .pill-open { background:#064e3b; color:#34d399; padding:2px 6px; border-radius:3px; font-size:10px; }
     .pill-closed { background:#1e293b; color:#94a3b8; padding:2px 6px; border-radius:3px; font-size:10px; }
     button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
-    button:hover { background:#0369a1; }
-    .logbox { height:150px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
-    .lessonbox { height:110px; overflow-y:auto; font-size:11px; line-height:1.45; color:#fde68a; background:#0b0f19; padding:8px; border-radius:4px; border:1px solid #334155; margin-top:10px; }
-    .chatbox { height:350px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; padding-right:4px; }
+    .logbox { height:180px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
+    .chatbox { height:350px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
     .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
     .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; white-space:pre-wrap; }
     .chat-input { display:flex; gap:6px; }
     .chat-input input { flex:1; background:#040812; border:1px solid #334155; color:#f8fafc; padding:8px; border-radius:4px; font-family:inherit; font-size:12px; }
-    .beam { stroke-dasharray: 6 6; animation: flowData 1.2s linear infinite; }
-    @keyframes flowData { to { stroke-dashoffset: -24; } }
-    .orbit-spin { transform-origin: 160px 155px; animation: spinSlow 24s linear infinite; }
-    @keyframes spinSlow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
-    .core-breathe { transform-origin: 160px 155px; animation: breathe 2.4s ease-in-out infinite; }
-    @keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
   </style>
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
-      <button onclick="triggerReport()">📋 CEO Monthly Report</button>
     </div>
   </div>
 
+  <div class="diag-bar" id="diagBar">🔍 Wallet & API Diagnostic: Loading...</div>
+
   <div class="kpis">
-    <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing Wallet...</strong></div>
+    <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing...</strong></div>
     <div class="kpi"><small>OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
     <div class="kpi"><small>VAULT LOCKED</small><strong id="vault">$0.00</strong></div>
-    <div class="kpi"><small>SELF-EVOLVING RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
+    <div class="kpi"><small>RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
   </div>
 
   <div class="main-grid">
     <div class="card">
-      <h3>⬡ GEOMETRIC 6-AGENT NEURAL CORE</h3>
+      <h3>⬡ 6-AGENT NEURAL CORE</h3>
       <svg viewBox="0 0 320 310" width="100%" height="260">
         <polygon points="160,25 272,90 272,220 160,285 48,220 48,90" fill="none" stroke="#1e293b" stroke-width="1.5"/>
-        <polygon points="160,48 252,101 252,209 160,262 68,209 68,101" fill="none" stroke="#0f172a" stroke-width="1"/>
-        <circle cx="160" cy="155" r="88" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 5" class="orbit-spin"/>
-        <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8" class="beam"/>
-        <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8" class="beam"/>
-        <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8" class="beam"/>
-        <line x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="1.8" class="beam"/>
-        <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8" class="beam"/>
-        <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8" class="beam"/>
-
+        <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8"/>
+        <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8"/>
+        <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8"/>
+        <line x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="1.8"/>
+        <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8"/>
+        <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8"/>
         <g id="node-SCAN"><polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/><text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text></g>
         <g id="node-MODELS"><polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/><text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text></g>
         <g id="node-RISK"><polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/><text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text></g>
         <g id="node-FILLS"><polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/><text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text></g>
         <g id="node-SIZE"><polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/><text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text></g>
         <g id="node-METAR"><polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text></g>
-
-        <g id="node-CHIEF" class="core-breathe"><polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
+        <g id="node-CHIEF"><polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
       </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px; border:1px solid #1e293b;">
-        ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong> | MODE: <strong id="ceoMode" style="color:#38bdf8;">SPRINT</strong>
+      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px;">
+        ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
       </div>
-      <div class="lessonbox" id="lessonsBox"><strong>🧠 SELF-EVOLUTION MEMORY:</strong><br/>Monitoring all settled trades for automatic root-cause learning.</div>
     </div>
 
     <div class="card">
       <h3>🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
       <table>
         <thead><tr><th>Status</th><th>Market</th><th>Entry</th><th>Now</th><th>TP</th><th>Live PnL</th></tr></thead>
-        <tbody id="activeTable"><tr><td colspan="6">Syncing live wallet positions...</td></tr></tbody>
+        <tbody id="activeTable"><tr><td colspan="6">Syncing...</td></tr></tbody>
       </table>
 
       <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
@@ -779,7 +668,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="Target dein, trade idea share karein, ya sawaal poochein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="CHIEF CEO se baat karein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -792,32 +681,13 @@ async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
   document.getElementById('status').innerText = d.status;
-  document.getElementById('treasury').innerText = d.balance_synced
-    ? `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`
-    : 'Syncing...';
+  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note + ' | Linked Wallets: ' + (d.linked_wallets.join(', ') || 'None');
+  document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
   document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
-  document.getElementById('ceoMode').innerText = d.vault_locked ? 'VAULT_LOCKED' : d.ceo_mode;
-  document.getElementById('riskRules').innerText = `Conf >=${Math.round(d.min_confidence*100)}% | Max $${d.max_entry_price.toFixed(2)}`;
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
   document.getElementById('openCount').innerText = d.active_positions.length;
   document.getElementById('closedCount').innerText = d.closed_trades.length;
-
-  ['SCAN','MODELS','METAR','RISK','SIZE','FILLS','CHIEF'].forEach(ag => {
-    const el = document.getElementById('node-' + ag);
-    if (el) {
-      const poly = el.querySelector('polygon');
-      if (poly) {
-        if (ag === d.active_agent) {
-          poly.setAttribute('stroke', '#34d399');
-          poly.setAttribute('stroke-width', '3.5');
-        } else if (ag === 'CHIEF') {
-          poly.setAttribute('stroke', '#f8fafc');
-          poly.setAttribute('stroke-width', '2.5');
-        }
-      }
-    }
-  });
 
   const ab = document.getElementById('activeTable');
   ab.innerHTML = d.active_positions.length ? d.active_positions.map(p => `
@@ -828,7 +698,7 @@ async function refresh() {
       <td>$${p.current_price.toFixed(2)}</td>
       <td>$${p.target.toFixed(2)}</td>
       <td class="${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="6">Scanning weather markets for qualifying entry...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6">No active positions found on linked wallets.</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
@@ -839,11 +709,6 @@ async function refresh() {
       <td>$${t.stake.toFixed(2)}</td>
       <td class="${t.pnl >= 0 ? 'pos' : 'neg'}">$${t.pnl.toFixed(2)}</td>
     </tr>`).join('') : '<tr><td colspan="5">No closed trades yet.</td></tr>';
-
-  if (d.lessons_learned && d.lessons_learned.length) {
-    document.getElementById('lessonsBox').innerHTML = '<strong>🧠 SELF-EVOLUTION LESSONS:</strong><br/>' +
-      d.lessons_learned.map(l => `• [${l.market}] ${l.lesson}`).join('<br/>');
-  }
 
   document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
 
@@ -876,12 +741,6 @@ async function sendCeoCmd() {
   }
 }
 
-async function triggerReport() {
-  const res = await fetch('/api/generate_ceo_report', {method:'POST'});
-  const r = await res.json();
-  alert("CEO Monthly Audit Generated!\\n\\nNet PnL: $" + r.net_pnl_pusd + "\\nWin Rate: " + r.win_rate + "%");
-}
-
 setInterval(refresh, 3500);
 refresh();
 </script>
@@ -908,10 +767,6 @@ def api_ceo_chat():
     reply = ask_chief_ceo_brain(user_msg)
     STATE["ceo_chat"].append({"role": "ceo", "text": reply})
     return jsonify({"ok": True, "reply": reply})
-
-@app.route("/api/generate_ceo_report", methods=["POST"])
-def api_ceo_report():
-    return jsonify(generate_ceo_accountability_report(send_mail=True))
 
 @app.route("/download_tax")
 def download_tax():
