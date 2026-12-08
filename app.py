@@ -1,8 +1,10 @@
 import os
 import json
 import time
+import inspect
 import threading
 import smtplib
+from decimal import Decimal
 from datetime import datetime, timezone
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
@@ -10,16 +12,16 @@ from io import BytesIO
 
 import requests
 import openpyxl
-from flask import Flask, jsonify, request, send_file, render_template_string
-from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, Side, PartialCreateOrderOptions
+from flask import Flask, jsonify, send_file, render_template_string
+from polymarket import PublicClient, SecureClient
 
 app = Flask(__name__)
 
 # --- ENVIRONMENT VARIABLES (Set in Railway) ---
-POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "")
-POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "")
-BOSS_EMAIL = os.getenv("BOSS_EMAIL", "")
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "")
+POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
+POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
+BOSS_EMAIL = os.getenv("BOSS_EMAIL", "").strip()
+GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 
 # --- GLOBAL STATE ---
@@ -46,24 +48,47 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
 
-# --- POLYMARKET CLOB V2 GNOSIS SAFE PROXY CLIENT (signature_type=2) ---
-clob_client = None
+# --- POLYMARKET OFFICIAL UNIFIED SDK INITIALIZATION ---
+public_client = PublicClient()
+secure_client = None
+
 if POLY_PRIVATE_KEY and POLY_FUNDER:
     try:
-        clob_client = ClobClient(
-            host="https://clob.polymarket.com",
-            key=POLY_PRIVATE_KEY,
-            chain_id=137,
-            signature_type=2,
-            funder=POLY_FUNDER
+        secure_client = SecureClient.create(
+            private_key=POLY_PRIVATE_KEY,
+            wallet=POLY_FUNDER
         )
-        creds = clob_client.create_or_derive_api_key()
-        clob_client.set_api_creds(creds)
-        add_log("SYSTEM", f"Polymarket CLOB V2 Safe Proxy authenticated (Signer: {clob_client.get_address()[:10]}... | Funder: {POLY_FUNDER[:10]}...).")
+        detected_wallet = getattr(secure_client, "wallet", POLY_FUNDER)
+        wallet_type = getattr(secure_client, "wallet_type", "deposit")
+        add_log("SYSTEM", f"Polymarket Unified SecureClient authenticated (Wallet: {str(detected_wallet)[:10]}... | Type: {wallet_type}).")
     except Exception as e:
-        add_log("ERROR", f"CLOB Init failed: {str(e)}")
+        add_log("ERROR", f"SecureClient Init failed: {str(e)}")
 elif not POLY_FUNDER:
     add_log("ERROR", "POLY_FUNDER_ADDRESS missing in Railway Variables!")
+
+def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
+    price_dec = Decimal(str(round(price_float, 2)))
+    size_dec = Decimal(str(round(size_float, 2)))
+
+    if hasattr(secure_client, "place_limit_order"):
+        return secure_client.place_limit_order(
+            asset_id=asset_id,
+            side=side_str,
+            price=price_dec,
+            size=size_dec
+        )
+
+    signed = secure_client.create_limit_order(
+        asset_id=asset_id,
+        side=side_str,
+        price=price_dec,
+        size=size_dec
+    )
+    for submit_fn_name in ("submit_order", "post_order", "send_order"):
+        if hasattr(secure_client, submit_fn_name):
+            return getattr(secure_client, submit_fn_name)(signed)
+
+    raise RuntimeError(f"No order submission method found on SecureClient: {[m for m in dir(secure_client) if 'order' in m]}")
 
 # --- 1ST-OF-MONTH CEO ACCOUNTABILITY & SELF-EVOLUTION ENGINE ---
 def generate_ceo_accountability_report(send_mail=True):
@@ -160,26 +185,17 @@ def stark_ai_worker():
             STATE["last_report_month"] = month_key
             generate_ceo_accountability_report(send_mail=True)
 
-        if STATE["status"] == "ACTIVE" and clob_client and LIVE_TRADING:
+        if STATE["status"] == "ACTIVE" and secure_client and LIVE_TRADING:
             try:
                 # 1. Monitor Active Open Positions for Auto-TP ($0.70)
                 for pos in list(STATE["active_positions"]):
-                    book = clob_client.get_order_book(pos["token_id"])
-                    best_bid = float(book.bids[0].price) if book.bids else pos["current_price"]
+                    book = public_client.get_order_book(pos["token_id"])
+                    best_bid = max((float(b.price) for b in book.bids), default=pos["current_price"]) if getattr(book, "bids", None) else pos["current_price"]
                     pos["current_price"] = best_bid
                     pos["unrealized_pnl"] = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
 
                     if best_bid >= STATE["auto_tp_price"]:
-                        clob_client.create_and_post_order(
-                            OrderArgs(
-                                price=best_bid,
-                                size=pos["shares"],
-                                side=Side.SELL,
-                                token_id=pos["token_id"]
-                            ),
-                            options=PartialCreateOrderOptions(tick_size="0.01"),
-                            order_type=OrderType.GTC
-                        )
+                        send_polymarket_limit_order(pos["token_id"], "SELL", best_bid, pos["shares"])
                         realized = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
                         STATE["treasury_pusd"] = round(STATE["treasury_pusd"] + pos["stake"] + realized, 2)
                         STATE["closed_trades"].insert(0, {
@@ -216,20 +232,11 @@ def stark_ai_worker():
                             if not tokens or not prices:
                                 continue
                             scanned_count += 1
-                            yes_price = float(prices[0])
+                            yes_price = round(float(prices[0]), 2)
                             if 0.08 <= yes_price <= STATE["max_entry_price"]:
                                 stake = min(5.0, round(STATE["treasury_pusd"] * 0.12, 2))
                                 shares = max(5.0, round(stake / yes_price, 2))
-                                clob_client.create_and_post_order(
-                                    OrderArgs(
-                                        price=yes_price,
-                                        size=shares,
-                                        side=Side.BUY,
-                                        token_id=tokens[0]
-                                    ),
-                                    options=PartialCreateOrderOptions(tick_size="0.01"),
-                                    order_type=OrderType.GTC
-                                )
+                                res = send_polymarket_limit_order(tokens[0], "BUY", yes_price, shares)
                                 STATE["treasury_pusd"] = round(STATE["treasury_pusd"] - stake, 2)
                                 STATE["active_positions"].append({
                                     "token_id": tokens[0],
@@ -241,11 +248,11 @@ def stark_ai_worker():
                                     "target": STATE["auto_tp_price"],
                                     "unrealized_pnl": 0.0
                                 })
-                                add_log("SNIPER", f"Executed BUY {shares} shares @ ${yes_price:.2f} on {question[:36]}")
+                                add_log("SNIPER", f"Executed BUY {shares} shares @ ${yes_price:.2f} on {question[:36]} | Resp: {str(res)[:60]}")
                                 break
                         add_log("SCANNER", f"Scanned {scanned_count} live weather markets cleanly.")
             except Exception as e:
-                add_log("SCANNER", f"Cycle check: {str(e)[:120]}")
+                add_log("SCANNER", f"Cycle check: {str(e)[:140]}")
 
         time.sleep(30)
 
