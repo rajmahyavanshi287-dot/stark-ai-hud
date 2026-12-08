@@ -11,8 +11,7 @@ from io import BytesIO
 import requests
 import openpyxl
 from flask import Flask, jsonify, request, send_file, render_template_string
-from py_clob_client.client import ClobClient
-from py_clob_client.clob_types import OrderArgs, OrderType
+from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, Side, PartialCreateOrderOptions
 
 app = Flask(__name__)
 
@@ -47,7 +46,7 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
 
-# --- POLYMARKET CLOB CLIENT INITIALIZATION ---
+# --- POLYMARKET CLOB V2 CLIENT INITIALIZATION ---
 clob_client = None
 if POLY_PRIVATE_KEY:
     try:
@@ -58,7 +57,8 @@ if POLY_PRIVATE_KEY:
             signature_type=0,
             funder=POLY_FUNDER if POLY_FUNDER else None
         )
-        clob_client.set_api_creds(clob_client.create_or_derive_api_creds())
+        creds = clob_client.create_or_derive_api_key()
+        clob_client.set_api_creds(creds)
         add_log("SYSTEM", "Polymarket CLOB V2 Hybrid Engine authenticated on Polygon (Chain 137).")
     except Exception as e:
         add_log("ERROR", f"CLOB Init failed: {str(e)}")
@@ -71,7 +71,6 @@ def generate_ceo_accountability_report(send_mail=True):
     total_pnl = round(sum(t["pnl"] for t in closed), 2)
     win_rate = round((len(wins) / len(closed) * 100), 1) if closed else 0.0
 
-    # Loss Root-Cause Audit & Self-Development Adjustment
     loss_reasons = []
     evolution_actions = []
     if losses:
@@ -94,7 +93,7 @@ def generate_ceo_accountability_report(send_mail=True):
         evolution_actions.append("Maintained optimal sniper filters; scanning additional Tier-1 airport METAR stations.")
 
     inr_pnl = round(total_pnl * 93.0, 2)
-    est_tax_inr = round(max(0.0, inr_pnl) * 0.312, 2)  # Sec 115BBH (30% + 4% Cess)
+    est_tax_inr = round(max(0.0, inr_pnl) * 0.312, 2)
 
     report = {
         "generated_at": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
@@ -155,7 +154,6 @@ def stark_ai_worker():
         now = datetime.now(timezone.utc)
         month_key = now.strftime("%Y-%m")
 
-        # Trigger 1st-of-the-month CEO Report automatically
         if now.day == 1 and STATE["last_report_month"] != month_key:
             STATE["last_report_month"] = month_key
             generate_ceo_accountability_report(send_mail=True)
@@ -170,13 +168,15 @@ def stark_ai_worker():
                     pos["unrealized_pnl"] = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
 
                     if best_bid >= STATE["auto_tp_price"]:
-                        sell_order = clob_client.create_and_post_order(
+                        clob_client.create_and_post_order(
                             OrderArgs(
                                 price=best_bid,
                                 size=pos["shares"],
-                                side="SELL",
+                                side=Side.SELL,
                                 token_id=pos["token_id"]
-                            )
+                            ),
+                            options=PartialCreateOrderOptions(tick_size="0.01"),
+                            order_type=OrderType.GTC
                         )
                         realized = round((best_bid - pos["entry_price"]) * pos["shares"], 2)
                         STATE["treasury_pusd"] = round(STATE["treasury_pusd"] + pos["stake"] + realized, 2)
@@ -192,7 +192,6 @@ def stark_ai_worker():
                         STATE["active_positions"].remove(pos)
                         add_log("FILLS", f"Auto-TP @ ${best_bid:.2f} filled on {pos['market']}! +${realized:.2f} pUSD")
 
-                        # Vault-Lock Check ($50 profit lock)
                         if STATE["treasury_pusd"] >= 48.0 + STATE["vault_target"]:
                             STATE["vault_locked_pusd"] = round(STATE["vault_locked_pusd"] + STATE["vault_target"], 2)
                             STATE["treasury_pusd"] = round(STATE["treasury_pusd"] - STATE["vault_target"], 2)
@@ -218,14 +217,16 @@ def stark_ai_worker():
                             yes_price = float(prices[0])
                             if 0.08 <= yes_price <= STATE["max_entry_price"]:
                                 stake = min(5.0, round(STATE["treasury_pusd"] * 0.12, 2))
-                                shares = round(stake / yes_price, 2)
+                                shares = max(5.0, round(stake / yes_price, 2))
                                 clob_client.create_and_post_order(
                                     OrderArgs(
                                         price=yes_price,
                                         size=shares,
-                                        side="BUY",
+                                        side=Side.BUY,
                                         token_id=tokens[0]
-                                    )
+                                    ),
+                                    options=PartialCreateOrderOptions(tick_size="0.01"),
+                                    order_type=OrderType.GTC
                                 )
                                 STATE["treasury_pusd"] = round(STATE["treasury_pusd"] - stake, 2)
                                 STATE["active_positions"].append({
@@ -242,11 +243,11 @@ def stark_ai_worker():
                                 break
                         add_log("SCANNER", f"Scanned {scanned_count} live weather markets cleanly.")
             except Exception as e:
-                add_log("SCANNER", f"Cycle check: {str(e)[:80]}")
+                add_log("SCANNER", f"Cycle check: {str(e)[:120]}")
 
         time.sleep(30)
 
-# --- DASHBOARD UI (WITH ACTIVE OPEN POSITIONS + 1ST-DATE CEO REPORT BANNER) ---
+# --- DASHBOARD UI ---
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
