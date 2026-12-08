@@ -10,6 +10,7 @@ from io import BytesIO
 
 import requests
 import openpyxl
+from web3 import Web3
 from flask import Flask, jsonify, request, send_file, render_template_string
 from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, Side, PartialCreateOrderOptions
 
@@ -45,6 +46,75 @@ def add_log(agent, msg):
     STATE["logs"].insert(0, entry)
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
+
+# --- ONE-TIME ON-CHAIN WALLET APPROVAL (NO VPN NEEDED) ---
+def ensure_polymarket_approvals():
+    if not POLY_PRIVATE_KEY:
+        return
+    try:
+        w3 = Web3(Web3.HTTPProvider("https://polygon-rpc.com", request_kwargs={"timeout": 15}))
+        if not w3.is_connected():
+            add_log("WALLET", "Polygon RPC busy, will retry approval check later.")
+            return
+
+        account = w3.eth.account.from_key(POLY_PRIVATE_KEY)
+        wallet = account.address
+
+        usdc_addr = Web3.to_checksum_address("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174")
+        ctf_addr = Web3.to_checksum_address("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045")
+        spenders = [
+            Web3.to_checksum_address("0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"),
+            Web3.to_checksum_address("0xC5d563A36AE78145C45a50134d48A1215220f80a"),
+            Web3.to_checksum_address("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296")
+        ]
+
+        erc20_abi = [
+            {"name": "allowance", "type": "function", "stateMutability": "view",
+             "inputs": [{"name": "owner", "type": "address"}, {"name": "spender", "type": "address"}],
+             "outputs": [{"name": "", "type": "uint256"}]},
+            {"name": "approve", "type": "function", "stateMutability": "nonpayable",
+             "inputs": [{"name": "spender", "type": "address"}, {"name": "amount", "type": "uint256"}],
+             "outputs": [{"name": "", "type": "bool"}]}
+        ]
+        ctf_abi = [
+            {"name": "isApprovedForAll", "type": "function", "stateMutability": "view",
+             "inputs": [{"name": "account", "type": "address"}, {"name": "operator", "type": "address"}],
+             "outputs": [{"name": "", "type": "bool"}]},
+            {"name": "setApprovalForAll", "type": "function", "stateMutability": "nonpayable",
+             "inputs": [{"name": "operator", "type": "address"}, {"name": "approved", "type": "bool"}],
+             "outputs": []}
+        ]
+
+        usdc = w3.eth.contract(address=usdc_addr, abi=erc20_abi)
+        ctf = w3.eth.contract(address=ctf_addr, abi=ctf_abi)
+        max_uint = 2**256 - 1
+        nonce = w3.eth.get_transaction_count(wallet, "pending")
+        gas_price = int(w3.eth.gas_price * 1.25)
+
+        for spender in spenders:
+            if usdc.functions.allowance(wallet, spender).call() < 10**12:
+                tx = usdc.functions.approve(spender, max_uint).build_transaction({
+                    "from": wallet, "nonce": nonce, "gas": 70000, "gasPrice": gas_price, "chainId": 137
+                })
+                signed = w3.eth.account.sign_transaction(tx, POLY_PRIVATE_KEY)
+                tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+                w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+                nonce += 1
+                add_log("WALLET", f"USDC trading enabled for {spender[:10]}...")
+
+            if not ctf.functions.isApprovedForAll(wallet, spender).call():
+                tx = ctf.functions.setApprovalForAll(spender, True).build_transaction({
+                    "from": wallet, "nonce": nonce, "gas": 70000, "gasPrice": gas_price, "chainId": 137
+                })
+                signed = w3.eth.account.sign_transaction(tx, POLY_PRIVATE_KEY)
+                tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
+                w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
+                nonce += 1
+                add_log("WALLET", f"Outcome token trading enabled for {spender[:10]}...")
+
+        add_log("WALLET", "Polymarket on-chain trading permissions verified & active!")
+    except Exception as e:
+        add_log("WALLET", f"Approval check note: {str(e)[:100]}")
 
 # --- POLYMARKET CLOB V2 CLIENT INITIALIZATION ---
 clob_client = None
@@ -150,6 +220,7 @@ Dashboard par login karke aap full Excel Tax Ledger bhi download kar sakte hain.
 # --- 24/7 BACKGROUND TRADING & SCHEDULER LOOP ---
 def stark_ai_worker():
     add_log("CHIEF", "Stark AI 24/7 Autonomous Worker booted on Railway.")
+    ensure_polymarket_approvals()
     while True:
         now = datetime.now(timezone.utc)
         month_key = now.strftime("%Y-%m")
