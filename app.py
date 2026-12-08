@@ -25,7 +25,7 @@ LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 # --- GLOBAL STATE ---
 STATE = {
     "status": "ACTIVE",
-    "treasury_pusd": 47.47,
+    "treasury_pusd": 46.47,
     "vault_locked_pusd": 0.00,
     "vault_target": 50.00,
     "min_confidence": 0.72,
@@ -46,20 +46,27 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
 
-# --- POLYMARKET CLOB V2 PROXY WALLET CLIENT INITIALIZATION ---
+# --- POLYMARKET CLOB V2 DEPOSIT WALLET CLIENT (POLY_1271 / signature_type=3) ---
 clob_client = None
 if POLY_PRIVATE_KEY and POLY_FUNDER:
     try:
+        temp_client = ClobClient(
+            host="https://clob.polymarket.com",
+            key=POLY_PRIVATE_KEY,
+            chain_id=137,
+            signature_type=3,
+            funder=POLY_FUNDER
+        )
+        creds = temp_client.create_or_derive_api_key()
         clob_client = ClobClient(
             host="https://clob.polymarket.com",
             key=POLY_PRIVATE_KEY,
             chain_id=137,
-            signature_type=1,
+            creds=creds,
+            signature_type=3,
             funder=POLY_FUNDER
         )
-        creds = clob_client.create_or_derive_api_key()
-        clob_client.set_api_creds(creds)
-        add_log("SYSTEM", f"Polymarket CLOB V2 Proxy Engine authenticated (Funder: {POLY_FUNDER[:10]}...).")
+        add_log("SYSTEM", f"Polymarket CLOB V2 Deposit Wallet Engine authenticated (Funder: {POLY_FUNDER[:10]}...).")
     except Exception as e:
         add_log("ERROR", f"CLOB Init failed: {str(e)}")
 elif not POLY_FUNDER:
@@ -194,7 +201,7 @@ def stark_ai_worker():
                         STATE["active_positions"].remove(pos)
                         add_log("FILLS", f"Auto-TP @ ${best_bid:.2f} filled on {pos['market']}! +${realized:.2f} pUSD")
 
-                        if STATE["treasury_pusd"] >= 47.47 + STATE["vault_target"]:
+                        if STATE["treasury_pusd"] >= 46.47 + STATE["vault_target"]:
                             STATE["vault_locked_pusd"] = round(STATE["vault_locked_pusd"] + STATE["vault_target"], 2)
                             STATE["treasury_pusd"] = round(STATE["treasury_pusd"] - STATE["vault_target"], 2)
                             add_log("VAULT", f"Milestone hit! Locked ${STATE['vault_target']:.2f} into Protected Vault.")
@@ -276,7 +283,7 @@ DASHBOARD_HTML = """
   <div class="topbar">
     <div><strong>STARK AI // NEURAL TRADING DESK v7.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
-      TREASURY: <strong id="treasury">$47.47</strong> pUSD &nbsp;|&nbsp;
+      TREASURY: <strong id="treasury">$46.47</strong> pUSD &nbsp;|&nbsp;
       VAULT LOCKED: <strong id="vault">$0.00</strong> pUSD &nbsp;|&nbsp;
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
