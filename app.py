@@ -20,6 +20,7 @@ app = Flask(__name__)
 # --- ENVIRONMENT VARIABLES (Set in Railway) ---
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
+GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 BOSS_EMAIL = os.getenv("BOSS_EMAIL", "").strip()
 GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
@@ -60,7 +61,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Good day, Boss. Stark AI v8.0 Geometric Neural Core aur Live Trade Ledger active hain. Aap koi bhi target ya execution order de sakte hain."
+            "text": "Good day, Boss. Mera neural brain ab live hai—aap mujhse strategy, weather data, active trades, risk settings, ya kisi bhi target par seedha baat kar sakte hain."
         }
     ],
     "monthly_report_ready": False,
@@ -117,6 +118,97 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
             return getattr(secure_client, submit_fn_name)(signed)
 
     raise RuntimeError("No order submission method found on SecureClient")
+
+# --- REAL LLM BRAIN FOR CHIEF CEO (GEMINI 2.5 FLASH + LIVE CONTEXT) ---
+def ask_chief_ceo_brain(user_msg):
+    # Apply direct control actions if requested
+    cmd = user_msg.lower()
+    nums = re.findall(r"\d+(?:\.\d+)?", cmd)
+    action_notes = []
+
+    if "target" in cmd and nums:
+        new_t = float(nums[0])
+        STATE["target_floor"] = new_t
+        STATE["vault_locked"] = STATE["treasury_pusd"] >= new_t
+        action_notes.append(f"Updated target_floor to ${new_t:.2f}")
+    if "aggressive" in cmd or "sprint" in cmd:
+        STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
+        action_notes.append("Switched ceo_mode to AGGRESSIVE_SPRINT (25% Quarter-Kelly)")
+    elif "conservative" in cmd or "safe mode" in cmd:
+        STATE["ceo_mode"] = "SPRINT_COMPOUND"
+        action_notes.append("Switched ceo_mode to SPRINT_COMPOUND (15% conservative)")
+    if "vault lock" in cmd or "lock profit" in cmd:
+        STATE["vault_locked"] = True
+        STATE["vault_locked_pusd"] = STATE["treasury_pusd"]
+        action_notes.append(f"Engaged Vault-Lock at ${STATE['vault_locked_pusd']:.2f}")
+    if "pause" in cmd or "trading band" in cmd:
+        STATE["status"] = "PAUSED"
+        action_notes.append("Set system status to PAUSED")
+    elif "resume" in cmd or "trading chalu" in cmd:
+        STATE["status"] = "ACTIVE"
+        action_notes.append("Set system status to ACTIVE")
+
+    if not GEMINI_API_KEY:
+        return (
+            "Boss, Railway Variables mein `GEMINI_API_KEY` missing hai, isliye mera conversational brain abhi offline hai. "
+            f"System status: {STATE['status']} | Treasury: ${STATE['treasury_pusd']:.2f} | Target: ${STATE['target_floor']:.2f}."
+        )
+
+    live_context = {
+        "system_status": STATE["status"],
+        "ceo_mode": STATE["ceo_mode"],
+        "free_treasury_pusd": STATE["treasury_pusd"],
+        "target_floor_pusd": STATE["target_floor"],
+        "vault_locked": STATE["vault_locked"],
+        "vault_locked_pusd": STATE["vault_locked_pusd"],
+        "risk_rules": {
+            "min_confidence": STATE["min_confidence"],
+            "min_ev": STATE["min_ev"],
+            "max_entry_price": STATE["max_entry_price"],
+            "auto_tp_price": STATE["auto_tp_price"]
+        },
+        "active_positions": STATE["active_positions"],
+        "closed_trades_count": len(STATE["closed_trades"]),
+        "recent_closed_trades": STATE["closed_trades"][:5],
+        "live_airport_metar": STATE["metar_snapshot"],
+        "weather_model_consensus": STATE["model_consensus"],
+        "recent_system_logs": STATE["logs"][:12],
+        "actions_executed_just_now": action_notes
+    }
+
+    system_prompt = (
+        "You are CHIEF, the autonomous AI CEO of Stark AI Weather Hedge Fund on Polymarket. "
+        "The user is your Boss (Owner). Reply in natural Hinglish (matching the user's tone), concisely, smartly, and directly—NEVER repeat a canned template. "
+        "You manage 6 sub-agents: SCAN (weather markets), MODELS (ECMWF/GFS/ICON), METAR (airport observations), RISK (Vault-Lock & EV gatekeeper), SIZE (Quarter-Kelly), and FILLS (execution & $0.70 Auto-TP). "
+        "Use the exact live system telemetry provided below to answer questions about open/closed trades, weather forecasts, strategy, why a trade was taken or skipped, or how to hit the target."
+    )
+
+    history = []
+    for m in STATE["ceo_chat"][-6:]:
+        role = "user" if m["role"] == "owner" else "model"
+        history.append({"role": role, "parts": [{"text": m["text"]}]})
+
+    history.append({
+        "role": "user",
+        "parts": [{"text": f"LIVE_TELEMETRY:\n{json.dumps(live_context)}\n\nBOSS_MESSAGE: {user_msg}"}]
+    })
+
+    try:
+        resp = requests.post(
+            f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={GEMINI_API_KEY}",
+            json={
+                "systemInstruction": {"parts": [{"text": system_prompt}]},
+                "contents": history,
+                "generationConfig": {"temperature": 0.6, "maxOutputTokens": 450}
+            },
+            timeout=15
+        )
+        if resp.status_code == 200:
+            data = resp.json()
+            return data["candidates"][0]["content"]["parts"][0]["text"].strip()
+        return f"Boss, Gemini API ne status {resp.status_code} diya: {resp.text[:120]}"
+    except Exception as e:
+        return f"Boss, neural link timeout hua: {str(e)[:100]}"
 
 # --- SYNC LIVE WALLET POSITIONS FROM POLYMARKET DATA API ---
 def sync_wallet_positions():
@@ -353,7 +445,7 @@ Last month ki CEO Accountability & Self-Evolution report taiyar hai:
 
 # --- 24/7 AUTONOMOUS 6-AGENT ORCHESTRATOR LOOP ---
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v8.0 Geometric Neural Core booted on Railway.")
+    add_log("CHIEF", "Stark AI v8.1 (Gemini CEO + 6-Agent Neural Core) booted on Railway.")
     sync_wallet_positions()
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
@@ -452,7 +544,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v8.0 — Geometric 6-Agent Weather Desk</title>
+  <title>STARK AI v8.1 — Geometric 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -475,24 +567,21 @@ DASHBOARD_HTML = """
     .logbox { height:185px; overflow-y:auto; font-size:11px; line-height:1.5; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
     .chatbox { height:310px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; padding-right:4px; }
     .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
-    .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; }
+    .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; white-space:pre-wrap; }
     .chat-input { display:flex; gap:6px; }
     .chat-input input { flex:1; background:#040812; border:1px solid #334155; color:#f8fafc; padding:8px; border-radius:4px; font-family:inherit; font-size:12px; }
 
-    /* GEOMETRIC NEURAL ANIMATIONS */
     .beam { stroke-dasharray: 6 6; animation: flowData 1.2s linear infinite; }
     @keyframes flowData { to { stroke-dashoffset: -24; } }
     .orbit-spin { transform-origin: 160px 155px; animation: spinSlow 24s linear infinite; }
     @keyframes spinSlow { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
     .core-breathe { transform-origin: 160px 155px; animation: breathe 2.4s ease-in-out infinite; }
     @keyframes breathe { 0%, 100% { transform: scale(1); } 50% { transform: scale(1.06); } }
-    .active-ring { stroke: #34d399; stroke-width: 3; fill: none; animation: radarPulse 1.3s ease-out infinite; }
-    @keyframes radarPulse { 0% { opacity: 1; } 100% { opacity: 0.15; } }
   </style>
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // GEOMETRIC 6-AGENT NEURAL DESK v8.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // GEOMETRIC 6-AGENT NEURAL DESK v8.1</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
@@ -518,12 +607,10 @@ DASHBOARD_HTML = """
           </filter>
         </defs>
 
-        <!-- Outer Geometric Hexagon Grid -->
         <polygon points="160,25 272,90 272,220 160,285 48,220 48,90" fill="none" stroke="#1e293b" stroke-width="1.5"/>
         <polygon points="160,48 252,101 252,209 160,262 68,209 68,101" fill="none" stroke="#0f172a" stroke-width="1"/>
         <circle cx="160" cy="155" r="88" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="3 5" class="orbit-spin"/>
 
-        <!-- Animated Data Beams (Sub-Agents <-> CHIEF Core) -->
         <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8" class="beam"/>
         <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8" class="beam"/>
         <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8" class="beam"/>
@@ -531,39 +618,31 @@ DASHBOARD_HTML = """
         <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8" class="beam"/>
         <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8" class="beam"/>
 
-        <!-- 6 Geometric Sub-Agent Hexagon/Diamond Nodes -->
-        <!-- 1. SCAN (Top) -->
         <g id="node-SCAN" filter="url(#glow)">
           <polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/>
           <text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text>
         </g>
-        <!-- 2. MODELS (Top-Right) -->
         <g id="node-MODELS" filter="url(#glow)">
           <polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/>
           <text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text>
         </g>
-        <!-- 3. RISK (Bottom-Right) -->
         <g id="node-RISK" filter="url(#glow)">
           <polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/>
           <text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text>
         </g>
-        <!-- 4. FILLS (Bottom) -->
         <g id="node-FILLS" filter="url(#glow)">
           <polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/>
           <text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text>
         </g>
-        <!-- 5. SIZE (Bottom-Left) -->
         <g id="node-SIZE" filter="url(#glow)">
           <polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/>
           <text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text>
         </g>
-        <!-- 6. METAR (Top-Left) -->
         <g id="node-METAR" filter="url(#glow)">
           <polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/>
           <text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text>
         </g>
 
-        <!-- Center Geometric CHIEF CEO Core -->
         <g id="node-CHIEF" class="core-breathe" filter="url(#glow)">
           <polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/>
           <text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text>
@@ -598,13 +677,15 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="Order dein (e.g. 'Target $200 kar do')..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
-        <button onclick="sendCeoCmd()">Send</button>
+        <input type="text" id="ceoInput" placeholder="CHIEF CEO se kuch bhi poochein ya order dein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
   </div>
 
 <script>
+let lastChatLen = 0;
+
 async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
@@ -656,22 +737,33 @@ async function refresh() {
 
   document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
 
-  const chatEl = document.getElementById('chatbox');
-  chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
-  chatEl.scrollTop = chatEl.scrollHeight;
+  if (d.ceo_chat.length !== lastChatLen) {
+    lastChatLen = d.ceo_chat.length;
+    const chatEl = document.getElementById('chatbox');
+    chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
+    chatEl.scrollTop = chatEl.scrollHeight;
+  }
 }
 
 async function sendCeoCmd() {
   const inp = document.getElementById('ceoInput');
+  const btn = document.getElementById('sendBtn');
   const text = inp.value.trim();
   if (!text) return;
   inp.value = '';
-  await fetch('/api/ceo_chat', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({message: text})
-  });
-  refresh();
+  btn.disabled = true;
+  btn.innerText = '...';
+  try {
+    await fetch('/api/ceo_chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text})
+    });
+    await refresh();
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Send';
+  }
 }
 
 async function triggerReport() {
@@ -703,38 +795,8 @@ def api_ceo_chat():
         return jsonify({"ok": False})
 
     STATE["ceo_chat"].append({"role": "owner", "text": user_msg})
-    cmd = user_msg.lower()
-    add_log("CHIEF", f"Owner Directive received: '{user_msg}'")
-
-    nums = re.findall(r"\d+(?:\.\d+)?", cmd)
-    if "target" in cmd and nums:
-        new_t = float(nums[0])
-        STATE["target_floor"] = new_t
-        STATE["vault_locked"] = STATE["treasury_pusd"] >= new_t
-        reply = f"Copy that, Boss. Target Floor update karke **${new_t:.2f}** kar diya hai. Sabhi 6 sub-agents isi target ke hisaab se compound karenge."
-    elif "aggressive" in cmd or "sprint" in cmd or "fast" in cmd:
-        STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
-        reply = "Understood, Boss. **AGGRESSIVE_SPRINT** mode active hai—SIZE agent ab 25% Quarter-Kelly compounding use karega."
-    elif "safe" in cmd or "normal" in cmd or "conservative" in cmd:
-        STATE["ceo_mode"] = "SPRINT_COMPOUND"
-        reply = "Safe mode active, Boss. Position sizing 15% conservative par set kar di hai."
-    elif "lock" in cmd:
-        STATE["vault_locked"] = True
-        STATE["vault_locked_pusd"] = STATE["treasury_pusd"]
-        reply = f"Vault-Lock manually engage kar diya hai (${STATE['vault_locked_pusd']:.2f} protected). Ab sirf naye profit se hi trades honge."
-    elif "pause" in cmd or "stop" in cmd or "band" in cmd:
-        STATE["status"] = "PAUSED"
-        reply = "System PAUSED kar diya hai, Boss. Jab dubara chalu karna ho toh 'resume' ya 'start' likh dein."
-    elif "start" in cmd or "resume" in cmd or "chalu" in cmd:
-        STATE["status"] = "ACTIVE"
-        reply = "System ACTIVE hai, Boss! Sabhi 6 agents live weather markets scan kar rahe hain."
-    else:
-        reply = (
-            f"Status Report, Boss: Treasury **${STATE['treasury_pusd']:.2f}** | "
-            f"Target **${STATE['target_floor']:.2f}** | Open Trades: **{len(STATE['active_positions'])}** | "
-            f"Closed Trades: **{len(STATE['closed_trades'])}** | Mode: **{STATE['ceo_mode']}**."
-        )
-
+    add_log("CHIEF", f"Boss message received: '{user_msg[:45]}'")
+    reply = ask_chief_ceo_brain(user_msg)
     STATE["ceo_chat"].append({"role": "ceo", "text": reply})
     return jsonify({"ok": True, "reply": reply})
 
