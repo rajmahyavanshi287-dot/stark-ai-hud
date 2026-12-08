@@ -3,3 +3,4 @@ gunicorn
 requests
 openpyxl
 py-clob-client-v2
+web3
