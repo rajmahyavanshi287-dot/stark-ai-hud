@@ -28,7 +28,6 @@ LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 POLYGON_RPCS = [
     "https://polygon-bor-rpc.publicnode.com",
     "https://1rpc.io/matic",
-    "https://rpc-mainnet.matic.quiknode.pro",
     "https://polygon.llamarpc.com"
 ]
 
@@ -57,6 +56,7 @@ STATE = {
     "active_agent": "CHIEF",
     "ceo_mode": "SPRINT_COMPOUND",
     "treasury_pusd": 0.00,
+    "portfolio_value_usd": 0.00,
     "balance_synced": False,
     "vault_locked_pusd": 0.00,
     "target_floor": 200.00,
@@ -65,6 +65,7 @@ STATE = {
     "min_ev": 0.35,
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
+    "linked_wallets": [],
     "owner_ideas": [],
     "lessons_learned": [],
     "metar_snapshot": {},
@@ -75,7 +76,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Good day, Boss. Stark AI v9.3 live hai—wallet balance, open limit orders, weather execution filters, aur Gemini CEO brain sab active hain."
+            "text": "Good day, Boss. Stark AI v9.4 live hai—ab Proxy + Signer dono wallets, CLOB collateral, open orders, aur Gemini CEO brain ek saath sync hain."
         }
     ],
     "monthly_report_ready": False,
@@ -94,92 +95,154 @@ def add_log(agent, msg):
 public_client = PublicClient()
 secure_client = None
 
+def get_all_candidate_wallets():
+    wallets = set()
+    if POLY_FUNDER and POLY_FUNDER.startswith("0x"):
+        wallets.add(POLY_FUNDER)
+    if secure_client:
+        for attr in ("wallet", "address", "funder", "proxy_wallet", "signer_address"):
+            val = getattr(secure_client, attr, None)
+            if isinstance(val, str) and val.startswith("0x") and len(val) == 42:
+                wallets.add(val)
+    # Also resolve Polymarket proxy profile address via Gamma public profile API
+    for w in list(wallets):
+        try:
+            r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=6)
+            if r.status_code == 200:
+                pdata = r.json()
+                proxy = pdata.get("proxyWallet") or pdata.get("address")
+                if isinstance(proxy, str) and proxy.startswith("0x") and len(proxy) == 42:
+                    wallets.add(proxy)
+        except Exception:
+            pass
+    STATE["linked_wallets"] = list(wallets)
+    return list(wallets)
+
 if POLY_PRIVATE_KEY and POLY_FUNDER:
     try:
         secure_client = SecureClient.create(
             private_key=POLY_PRIVATE_KEY,
             wallet=POLY_FUNDER
         )
-        add_log("CHIEF", f"Deposit Wallet authenticated ({POLY_FUNDER[:10]}...).")
+        found = get_all_candidate_wallets()
+        add_log("CHIEF", f"Wallets linked ({len(found)}): {', '.join(w[:10]+'...' for w in found)}")
     except Exception as e:
         add_log("RISK", f"SecureClient Init failed: {str(e)}")
 
 def sync_live_wallet_balance():
-    if not POLY_FUNDER or not POLY_FUNDER.startswith("0x"):
+    wallets = get_all_candidate_wallets()
+    if not wallets:
         return
-    clean_addr = POLY_FUNDER[2:].lower().zfill(64)
-    call_data = "0x70a08231" + clean_addr
-    total_usd = 0.0
+
+    total_onchain_usd = 0.0
     fetched_any = False
 
-    for token_addr in COLLATERAL_CONTRACTS:
-        for rpc in POLYGON_RPCS:
-            try:
-                r = requests.post(
-                    rpc,
-                    json={
-                        "jsonrpc": "2.0",
-                        "method": "eth_call",
-                        "params": [{"to": token_addr, "data": call_data}, "latest"],
-                        "id": 1
-                    },
-                    timeout=6
-                )
-                if r.status_code == 200 and "result" in r.json():
-                    hex_val = r.json()["result"]
-                    if hex_val and hex_val != "0x":
-                        total_usd += int(hex_val, 16) / 1_000_000.0
+    # 1. Check Polygon ERC-20 (USDC.e + Native USDC) across all linked wallets
+    for w in wallets:
+        clean_addr = w[2:].lower().zfill(64)
+        call_data = "0x70a08231" + clean_addr
+        for token_addr in COLLATERAL_CONTRACTS:
+            for rpc in POLYGON_RPCS:
+                try:
+                    r = requests.post(
+                        rpc,
+                        json={
+                            "jsonrpc": "2.0",
+                            "method": "eth_call",
+                            "params": [{"to": token_addr, "data": call_data}, "latest"],
+                            "id": 1
+                        },
+                        timeout=6
+                    )
+                    if r.status_code == 200 and "result" in r.json():
+                        hex_val = r.json()["result"]
+                        if hex_val and hex_val != "0x":
+                            total_onchain_usd += int(hex_val, 16) / 1_000_000.0
+                            fetched_any = True
+                            break
+                except Exception:
+                    continue
+
+    # 2. Also check Polymarket CLOB internal collateral balance if available
+    clob_usd = 0.0
+    if secure_client:
+        for fn_name in ("get_balance", "get_collateral_balance", "get_balance_allowance"):
+            if hasattr(secure_client, fn_name):
+                try:
+                    res = getattr(secure_client, fn_name)()
+                    if isinstance(res, dict) and "balance" in res:
+                        raw_b = float(res["balance"])
+                        clob_usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
                         fetched_any = True
                         break
-            except Exception:
-                continue
+                    elif isinstance(res, (int, float, Decimal)):
+                        val = float(res)
+                        clob_usd = val / 1_000_000.0 if val > 10000 else val
+                        fetched_any = True
+                        break
+                except Exception:
+                    continue
 
+    best_free = max(total_onchain_usd, clob_usd)
     if fetched_any:
-        STATE["treasury_pusd"] = round(total_usd, 2)
+        STATE["treasury_pusd"] = round(best_free, 2)
         STATE["balance_synced"] = True
 
 def sync_wallet_positions_and_history():
-    if not POLY_FUNDER:
+    wallets = get_all_candidate_wallets()
+    if not wallets:
         return
+
     combined_active = []
     seen_tokens = set()
+    pos_value_sum = 0.0
 
-    # 1. Filled Active Positions from Polymarket Data API
-    try:
-        resp = requests.get(
-            f"https://data-api.polymarket.com/positions?user={POLY_FUNDER}&sizeThreshold=0.05",
-            timeout=10
-        )
-        if resp.status_code == 200:
-            for item in resp.json():
-                asset_id = str(item.get("asset", ""))
-                size = float(item.get("size", 0))
-                if not asset_id or size <= 0:
-                    continue
-                avg_price = float(item.get("avgPrice", 0.15))
-                cur_price = float(item.get("curPrice", avg_price))
-                title = item.get("title", "Active Position")[:46]
-                stake = round(size * avg_price, 2)
-                pnl = round((cur_price - avg_price) * size, 2)
-                combined_active.append({
-                    "token_id": asset_id,
-                    "status_tag": "FILLED",
-                    "market": title,
-                    "entry_price": round(avg_price, 2),
-                    "current_price": round(cur_price, 2),
-                    "shares": round(size, 2),
-                    "stake": stake,
-                    "target": STATE["auto_tp_price"],
-                    "unrealized_pnl": pnl
-                })
-                seen_tokens.add(asset_id)
-    except Exception:
-        pass
+    # 1. Filled Active Positions across all linked wallets (Signer + Proxy)
+    for w in wallets:
+        try:
+            resp = requests.get(
+                f"https://data-api.polymarket.com/positions?user={w}&sizeThreshold=0.01",
+                timeout=10
+            )
+            if resp.status_code == 200:
+                for item in resp.json():
+                    asset_id = str(item.get("asset", ""))
+                    size = float(item.get("size", 0))
+                    if not asset_id or size <= 0 or asset_id in seen_tokens:
+                        continue
+                    avg_price = float(item.get("avgPrice", 0.15))
+                    cur_price = float(item.get("curPrice", avg_price))
+                    title = item.get("title", "Active Position")[:46]
+                    stake = round(size * avg_price, 2)
+                    cur_val = round(size * cur_price, 2)
+                    pnl = round((cur_price - avg_price) * size, 2)
+                    pos_value_sum += cur_val
+                    combined_active.append({
+                        "token_id": asset_id,
+                        "status_tag": "FILLED",
+                        "market": title,
+                        "entry_price": round(avg_price, 2),
+                        "current_price": round(cur_price, 2),
+                        "shares": round(size, 2),
+                        "stake": stake,
+                        "target": STATE["auto_tp_price"],
+                        "unrealized_pnl": pnl
+                    })
+                    seen_tokens.add(asset_id)
+        except Exception:
+            pass
 
     # 2. Unfilled Open Limit Orders from Polymarket CLOB
     if secure_client and hasattr(secure_client, "get_orders"):
         try:
-            open_orders = secure_client.get_orders() or []
+            raw_orders = secure_client.get_orders()
+            if isinstance(raw_orders, dict):
+                open_orders = raw_orders.get("data", []) or raw_orders.get("orders", [])
+            elif isinstance(raw_orders, list):
+                open_orders = raw_orders
+            else:
+                open_orders = []
+
             for o in open_orders:
                 oid = str(getattr(o, "asset_id", "") or (o.get("asset_id") if isinstance(o, dict) else ""))
                 if not oid or oid in seen_tokens:
@@ -187,14 +250,16 @@ def sync_wallet_positions_and_history():
                 price = float(getattr(o, "price", 0) or (o.get("price", 0) if isinstance(o, dict) else 0))
                 size = float(getattr(o, "original_size", 0) or (o.get("original_size", 0) if isinstance(o, dict) else 0))
                 if size > 0:
+                    locked_val = round(price * size, 2)
+                    pos_value_sum += locked_val
                     combined_active.append({
                         "token_id": oid,
                         "status_tag": "OPEN ORDER",
-                        "market": f"CLOB Order ({oid[:10]}...)",
+                        "market": f"Limit Order ({oid[:10]}...)",
                         "entry_price": round(price, 2),
                         "current_price": round(price, 2),
                         "shares": round(size, 2),
-                        "stake": round(price * size, 2),
+                        "stake": locked_val,
                         "target": STATE["auto_tp_price"],
                         "unrealized_pnl": 0.0
                     })
@@ -202,40 +267,42 @@ def sync_wallet_positions_and_history():
         except Exception:
             pass
 
-    if combined_active:
-        STATE["active_positions"] = combined_active
+    STATE["active_positions"] = combined_active
+    STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
 
-    # 3. Closed / Settled Trades
-    try:
-        c_resp = requests.get(
-            f"https://data-api.polymarket.com/closed-positions?user={POLY_FUNDER}&limit=25",
-            timeout=10
-        )
-        if c_resp.status_code == 200:
-            existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
-            for item in c_resp.json():
-                title = item.get("title", "Settled Market")[:46]
-                ts = str(item.get("timestamp", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")))[:16]
-                if (title, ts) in existing_keys:
-                    continue
-                avg_p = round(float(item.get("avgPrice", 0.15)), 2)
-                exit_p = round(float(item.get("curPrice", 0.0)), 2)
-                pnl = round(float(item.get("realizedPnl", 0.0)), 2)
-                stake = round(float(item.get("totalBought", 0.0)), 2)
-                trade_rec = {
-                    "timestamp": ts,
-                    "market": title,
-                    "entry": avg_p,
-                    "exit": exit_p,
-                    "stake": stake,
-                    "pnl": pnl,
-                    "loss_reason": ""
-                }
-                STATE["closed_trades"].append(trade_rec)
-                if pnl < 0:
-                    run_loss_post_mortem(trade_rec)
-    except Exception:
-        pass
+    # 3. Closed / Settled Trades across all linked wallets
+    for w in wallets:
+        try:
+            c_resp = requests.get(
+                f"https://data-api.polymarket.com/closed-positions?user={w}&limit=25",
+                timeout=10
+            )
+            if c_resp.status_code == 200:
+                existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
+                for item in c_resp.json():
+                    title = item.get("title", "Settled Market")[:46]
+                    ts = str(item.get("timestamp", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")))[:16]
+                    if (title, ts) in existing_keys:
+                        continue
+                    avg_p = round(float(item.get("avgPrice", 0.15)), 2)
+                    exit_p = round(float(item.get("curPrice", 0.0)), 2)
+                    pnl = round(float(item.get("realizedPnl", 0.0)), 2)
+                    stake = round(float(item.get("totalBought", 0.0)), 2)
+                    trade_rec = {
+                        "timestamp": ts,
+                        "market": title,
+                        "entry": avg_p,
+                        "exit": exit_p,
+                        "stake": stake,
+                        "pnl": pnl,
+                        "loss_reason": ""
+                    }
+                    STATE["closed_trades"].append(trade_rec)
+                    existing_keys.add((title, ts))
+                    if pnl < 0:
+                        run_loss_post_mortem(trade_rec)
+        except Exception:
+            pass
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     price_dec = Decimal(str(round(price_float, 2)))
@@ -350,9 +417,11 @@ def ask_chief_ceo_brain(user_msg):
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
-        "live_onchain_free_balance_usd": STATE["treasury_pusd"],
+        "linked_wallets": STATE["linked_wallets"],
+        "free_cash_balance_usd": STATE["treasury_pusd"],
+        "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
+        "total_account_equity_usd": round(STATE["treasury_pusd"] + STATE["portfolio_value_usd"], 2),
         "target_floor_usd": STATE["target_floor"],
-        "vault_locked": STATE["vault_locked"],
         "risk_rules": {
             "min_confidence": STATE["min_confidence"],
             "min_ev": STATE["min_ev"],
@@ -362,7 +431,7 @@ def ask_chief_ceo_brain(user_msg):
         "owner_saved_ideas": STATE["owner_ideas"],
         "self_evolution_lessons_learned": STATE["lessons_learned"][:5],
         "active_positions": STATE["active_positions"],
-        "closed_trades_count": len(STATE["closed_trades"]),
+        "closed_trades": STATE["closed_trades"][:8],
         "live_airport_metar": STATE["metar_snapshot"],
         "weather_model_consensus": STATE["model_consensus"],
         "recent_system_logs": STATE["logs"][:10],
@@ -515,7 +584,7 @@ def generate_ceo_accountability_report(send_mail=True):
     return report
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.3 (Live Wallet + Open Orders + Smart Weather Sniper) booted.")
+    add_log("CHIEF", "Stark AI v9.4 (Proxy+Signer Auto-Sync + CLOB Collateral + Weather Sniper) booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -599,7 +668,7 @@ def stark_ai_worker():
                             add_log("FILLS", f"ORDER PLACED: {str(res)[:60]}")
                             break
 
-                add_log("CHIEF", f"Cycle done: {len(weather_markets)} weather ({candidates} in price band) | Free Bal: ${STATE['treasury_pusd']:.2f} | Active: {len(STATE['active_positions'])}")
+                add_log("CHIEF", f"Cycle done: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} | In Trades: ${STATE['portfolio_value_usd']:.2f}")
             except Exception as e:
                 add_log("RISK", f"Cycle error: {str(e)[:140]}")
 
@@ -609,7 +678,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.3 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.4 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -646,7 +715,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.3</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
@@ -654,7 +723,7 @@ DASHBOARD_HTML = """
   </div>
 
   <div class="kpis">
-    <div class="kpi"><small>LIVE ON-CHAIN FREE WALLET</small><strong id="treasury">Syncing Wallet...</strong></div>
+    <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing Wallet...</strong></div>
     <div class="kpi"><small>OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
     <div class="kpi"><small>VAULT LOCKED</small><strong id="vault">$0.00</strong></div>
     <div class="kpi"><small>SELF-EVOLVING RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
@@ -723,7 +792,9 @@ async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
   document.getElementById('status').innerText = d.status;
-  document.getElementById('treasury').innerText = d.balance_synced ? ('$' + d.treasury_pusd.toFixed(2)) : 'Syncing...';
+  document.getElementById('treasury').innerText = d.balance_synced
+    ? `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`
+    : 'Syncing...';
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
   document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
   document.getElementById('ceoMode').innerText = d.vault_locked ? 'VAULT_LOCKED' : d.ceo_mode;
