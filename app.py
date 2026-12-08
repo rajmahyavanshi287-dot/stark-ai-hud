@@ -10,7 +10,6 @@ from io import BytesIO
 
 import requests
 import openpyxl
-from web3 import Web3
 from flask import Flask, jsonify, request, send_file, render_template_string
 from py_clob_client_v2 import ClobClient, OrderArgs, OrderType, Side, PartialCreateOrderOptions
 
@@ -26,7 +25,7 @@ LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 # --- GLOBAL STATE ---
 STATE = {
     "status": "ACTIVE",
-    "treasury_pusd": 48.00,
+    "treasury_pusd": 47.47,
     "vault_locked_pusd": 0.00,
     "vault_target": 50.00,
     "min_confidence": 0.72,
@@ -47,91 +46,24 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:80]
     print(entry, flush=True)
 
-# --- ONE-TIME ON-CHAIN WALLET APPROVAL (NO VPN NEEDED) ---
-def ensure_polymarket_approvals():
-    if not POLY_PRIVATE_KEY:
-        return
-    try:
-        w3 = Web3(Web3.HTTPProvider("https://polygon-rpc.com", request_kwargs={"timeout": 15}))
-        if not w3.is_connected():
-            add_log("WALLET", "Polygon RPC busy, will retry approval check later.")
-            return
-
-        account = w3.eth.account.from_key(POLY_PRIVATE_KEY)
-        wallet = account.address
-
-        usdc_addr = Web3.to_checksum_address("0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174")
-        ctf_addr = Web3.to_checksum_address("0x4D97DCd97eC945f40cF65F87097ACe5EA0476045")
-        spenders = [
-            Web3.to_checksum_address("0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E"),
-            Web3.to_checksum_address("0xC5d563A36AE78145C45a50134d48A1215220f80a"),
-            Web3.to_checksum_address("0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296")
-        ]
-
-        erc20_abi = [
-            {"name": "allowance", "type": "function", "stateMutability": "view",
-             "inputs": [{"name": "owner", "type": "address"}, {"name": "spender", "type": "address"}],
-             "outputs": [{"name": "", "type": "uint256"}]},
-            {"name": "approve", "type": "function", "stateMutability": "nonpayable",
-             "inputs": [{"name": "spender", "type": "address"}, {"name": "amount", "type": "uint256"}],
-             "outputs": [{"name": "", "type": "bool"}]}
-        ]
-        ctf_abi = [
-            {"name": "isApprovedForAll", "type": "function", "stateMutability": "view",
-             "inputs": [{"name": "account", "type": "address"}, {"name": "operator", "type": "address"}],
-             "outputs": [{"name": "", "type": "bool"}]},
-            {"name": "setApprovalForAll", "type": "function", "stateMutability": "nonpayable",
-             "inputs": [{"name": "operator", "type": "address"}, {"name": "approved", "type": "bool"}],
-             "outputs": []}
-        ]
-
-        usdc = w3.eth.contract(address=usdc_addr, abi=erc20_abi)
-        ctf = w3.eth.contract(address=ctf_addr, abi=ctf_abi)
-        max_uint = 2**256 - 1
-        nonce = w3.eth.get_transaction_count(wallet, "pending")
-        gas_price = int(w3.eth.gas_price * 1.25)
-
-        for spender in spenders:
-            if usdc.functions.allowance(wallet, spender).call() < 10**12:
-                tx = usdc.functions.approve(spender, max_uint).build_transaction({
-                    "from": wallet, "nonce": nonce, "gas": 70000, "gasPrice": gas_price, "chainId": 137
-                })
-                signed = w3.eth.account.sign_transaction(tx, POLY_PRIVATE_KEY)
-                tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
-                w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
-                nonce += 1
-                add_log("WALLET", f"USDC trading enabled for {spender[:10]}...")
-
-            if not ctf.functions.isApprovedForAll(wallet, spender).call():
-                tx = ctf.functions.setApprovalForAll(spender, True).build_transaction({
-                    "from": wallet, "nonce": nonce, "gas": 70000, "gasPrice": gas_price, "chainId": 137
-                })
-                signed = w3.eth.account.sign_transaction(tx, POLY_PRIVATE_KEY)
-                tx_hash = w3.eth.send_raw_transaction(signed.raw_transaction)
-                w3.eth.wait_for_transaction_receipt(tx_hash, timeout=60)
-                nonce += 1
-                add_log("WALLET", f"Outcome token trading enabled for {spender[:10]}...")
-
-        add_log("WALLET", "Polymarket on-chain trading permissions verified & active!")
-    except Exception as e:
-        add_log("WALLET", f"Approval check note: {str(e)[:100]}")
-
-# --- POLYMARKET CLOB V2 CLIENT INITIALIZATION ---
+# --- POLYMARKET CLOB V2 PROXY WALLET CLIENT INITIALIZATION ---
 clob_client = None
-if POLY_PRIVATE_KEY:
+if POLY_PRIVATE_KEY and POLY_FUNDER:
     try:
         clob_client = ClobClient(
             host="https://clob.polymarket.com",
             key=POLY_PRIVATE_KEY,
             chain_id=137,
-            signature_type=0,
-            funder=POLY_FUNDER if POLY_FUNDER else None
+            signature_type=1,
+            funder=POLY_FUNDER
         )
         creds = clob_client.create_or_derive_api_key()
         clob_client.set_api_creds(creds)
-        add_log("SYSTEM", "Polymarket CLOB V2 Hybrid Engine authenticated on Polygon (Chain 137).")
+        add_log("SYSTEM", f"Polymarket CLOB V2 Proxy Engine authenticated (Funder: {POLY_FUNDER[:10]}...).")
     except Exception as e:
         add_log("ERROR", f"CLOB Init failed: {str(e)}")
+elif not POLY_FUNDER:
+    add_log("ERROR", "POLY_FUNDER_ADDRESS missing in Railway Variables!")
 
 # --- 1ST-OF-MONTH CEO ACCOUNTABILITY & SELF-EVOLUTION ENGINE ---
 def generate_ceo_accountability_report(send_mail=True):
@@ -220,7 +152,6 @@ Dashboard par login karke aap full Excel Tax Ledger bhi download kar sakte hain.
 # --- 24/7 BACKGROUND TRADING & SCHEDULER LOOP ---
 def stark_ai_worker():
     add_log("CHIEF", "Stark AI 24/7 Autonomous Worker booted on Railway.")
-    ensure_polymarket_approvals()
     while True:
         now = datetime.now(timezone.utc)
         month_key = now.strftime("%Y-%m")
@@ -263,7 +194,7 @@ def stark_ai_worker():
                         STATE["active_positions"].remove(pos)
                         add_log("FILLS", f"Auto-TP @ ${best_bid:.2f} filled on {pos['market']}! +${realized:.2f} pUSD")
 
-                        if STATE["treasury_pusd"] >= 48.0 + STATE["vault_target"]:
+                        if STATE["treasury_pusd"] >= 47.47 + STATE["vault_target"]:
                             STATE["vault_locked_pusd"] = round(STATE["vault_locked_pusd"] + STATE["vault_target"], 2)
                             STATE["treasury_pusd"] = round(STATE["treasury_pusd"] - STATE["vault_target"], 2)
                             add_log("VAULT", f"Milestone hit! Locked ${STATE['vault_target']:.2f} into Protected Vault.")
@@ -345,7 +276,7 @@ DASHBOARD_HTML = """
   <div class="topbar">
     <div><strong>STARK AI // NEURAL TRADING DESK v7.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
-      TREASURY: <strong id="treasury">$48.00</strong> pUSD &nbsp;|&nbsp;
+      TREASURY: <strong id="treasury">$47.47</strong> pUSD &nbsp;|&nbsp;
       VAULT LOCKED: <strong id="vault">$0.00</strong> pUSD &nbsp;|&nbsp;
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
       <button onclick="triggerReport()">📋 CEO Monthly Report</button>
