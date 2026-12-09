@@ -4,3 +4,4 @@ requests
 openpyxl
 polymarket-client
 py-clob-client
+web3
