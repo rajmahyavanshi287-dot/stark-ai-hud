@@ -13,12 +13,13 @@ from flask import Flask, jsonify, request, send_file, render_template_string
 
 app = Flask(__name__)
 
-# --- LOCKED LOWERCASE PROXY WALLET & ENVIRONMENT VARIABLES ---
+# --- LOCKED PROXY WALLET & ENVIRONMENT VARIABLES ---
 PROXY_WALLET = "0x21a658a1fd39a2c19353d642db9bc39815505494"
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.86"))
+POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "auto").strip().lower()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -76,7 +77,7 @@ STATE = {
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
-    "diagnostic_note": "Connecting to Stark7200...",
+    "diagnostic_note": "Connecting Stark...",
     "live_activity_feed": [],
     "metar_snapshot": {},
     "model_consensus": {},
@@ -86,13 +87,13 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v11.6 live hai! API key signer aur order signer sync fix active ho gaya hai."
+            "text": "Boss, Stark v11.7 live hai! Direct EOA (signature_type=0) aur Proxy mode dono ready hain."
         }
     ],
 }
 
 clob_direct = None
-active_sig_type = 1
+active_sig_type = 0
 clob_sdk_ver = "none"
 
 
@@ -154,6 +155,14 @@ def build_clob_client_for_sig(sig_type):
     return client
 
 
+def get_sig_order():
+    if POLY_EXECUTION_MODE == "eoa":
+        return (0,)
+    if POLY_EXECUTION_MODE == "proxy":
+        return (1, 2, 0)
+    return (0, 1, 2)
+
+
 def query_clob_balance_all_modes():
     if clob_direct is None:
         return 0.0, STATE.get("clob_mode") or "no_client"
@@ -161,7 +170,7 @@ def query_clob_balance_all_modes():
     best_usd = 0.0
     try:
         _, _, _, _, BalanceAllowanceParams, AssetType = load_clob_sdk()
-        for st in (1, 3, 2, 0):
+        for st in get_sig_order():
             try:
                 p = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=st)
                 try:
@@ -194,7 +203,7 @@ def init_direct_clob():
         sdk_ver, _, _, _, _, _ = load_clob_sdk()
         clob_sdk_ver = sdk_ver
         last_err = ""
-        for st in (1, 3, 2, 0):
+        for st in get_sig_order():
             try:
                 client = build_clob_client_for_sig(st)
                 clob_direct = client
@@ -224,6 +233,8 @@ def extract_v2_list(payload):
 
 
 def read_erc20_balance(wallet_addr, token_addr):
+    if not wallet_addr:
+        return 0.0
     clean_addr = wallet_addr[2:].lower().zfill(64)
     call_data = "0x70a08231" + clean_addr
     for rpc in POLYGON_RPCS:
@@ -273,13 +284,16 @@ def fetch_polymarket_cash_fallback(wallet_addr):
 
 
 def sync_stark7200_portfolio():
+    signer_addr = get_signer_address()
+    track_wallet = signer_addr if (POLY_EXECUTION_MODE == "eoa" and signer_addr) else PROXY_WALLET
+
     clob_usd, _ = query_clob_balance_all_modes()
 
-    usdc_e = read_erc20_balance(PROXY_WALLET, COLLATERAL_CONTRACTS[0][1])
-    usdc_nat = read_erc20_balance(PROXY_WALLET, COLLATERAL_CONTRACTS[1][1])
+    usdc_e = read_erc20_balance(track_wallet, COLLATERAL_CONTRACTS[0][1])
+    usdc_nat = read_erc20_balance(track_wallet, COLLATERAL_CONTRACTS[1][1])
     onchain_usd = usdc_e + usdc_nat
 
-    api_cash = fetch_polymarket_cash_fallback(PROXY_WALLET) if max(clob_usd, onchain_usd) == 0 else 0.0
+    api_cash = fetch_polymarket_cash_fallback(track_wallet) if max(clob_usd, onchain_usd) == 0 else 0.0
 
     STATE["usdc_e_bal"] = round(usdc_e, 2)
     STATE["usdc_native_bal"] = round(usdc_nat, 2)
@@ -290,7 +304,7 @@ def sync_stark7200_portfolio():
     positions_val = 0.0
     try:
         resp = requests.get(
-            f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET.lower()}&status=OPEN",
+            f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
             headers=BROWSER_HEADERS,
             timeout=8,
         )
@@ -375,7 +389,7 @@ def sync_stark7200_portfolio():
 
     cash_usd = max(clob_usd, onchain_usd, api_cash)
     cash_source = "LiveAPI"
-    if cash_usd == 0.0 and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
+    if cash_usd == 0.0 and POLY_EXECUTION_MODE != "eoa" and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
         cash_usd = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
         cash_source = "ProxyLedger"
 
@@ -384,15 +398,15 @@ def sync_stark7200_portfolio():
     STATE["total_equity_usd"] = round(cash_usd + positions_val, 2)
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
-    signer_short = f"{STATE['signer_wallet'][:8]}.." if STATE.get("signer_wallet") else "none"
+    signer_short = f"{signer_addr[:8]}.." if signer_addr else "none"
     STATE["diagnostic_note"] = (
-        f"Stark7200(sig={signer_short}|sdk={clob_sdk_ver}|st={active_sig_type}) | "
+        f"Stark(sig={signer_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}) | "
         f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
     try:
         c_resp = requests.get(
-            f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET.lower()}&status=CLOSED",
+            f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=CLOSED",
             headers=BROWSER_HEADERS,
             timeout=8,
         )
@@ -586,26 +600,7 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     global clob_direct, active_sig_type
     if clob_direct is None:
         raise RuntimeError("Direct CLOB client not initialized")
-
-    try:
-        return _post_order_with_client(clob_direct, asset_id, side_str, price_float, size_float)
-    except Exception as e:
-        err_txt = str(e).lower()
-        if any(k in err_txt for k in ("maker address not allowed", "signer address has to be the address of the api key")):
-            for candidate_st in (3, 2):
-                if active_sig_type == candidate_st:
-                    continue
-                try:
-                    add_log("CHIEF", f"Signer/flow mismatch on sig={active_sig_type} — retrying with fresh client (sig={candidate_st})...")
-                    fresh_client = build_clob_client_for_sig(candidate_st)
-                    res = _post_order_with_client(fresh_client, asset_id, side_str, price_float, size_float)
-                    clob_direct = fresh_client
-                    active_sig_type = candidate_st
-                    STATE["clob_mode"] = f"clob-{clob_sdk_ver}-sig{candidate_st}"
-                    return res
-                except Exception as inner_e:
-                    add_log("RISK", f"Retry sig={candidate_st} err: {str(inner_e)[:80]}")
-        raise
+    return _post_order_with_client(clob_direct, asset_id, side_str, price_float, size_float)
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=300):
@@ -809,12 +804,12 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v11.6 (Signer-Synced Client + 6-Agent Core) started.")
+    add_log("CHIEF", "Stark v11.7 (EOA + Proxy Mode + 6-Agent Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
         "WALLET SYNC",
-        f"Stark7200 Connected | Cash: ${STATE['treasury_pusd']:.2f} | Positions: ${STATE['portfolio_value_usd']:.2f}",
+        f"Stark Connected | Cash: ${STATE['treasury_pusd']:.2f} | Positions: ${STATE['portfolio_value_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -901,7 +896,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v11.6 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v11.7 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -968,7 +963,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
