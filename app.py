@@ -77,7 +77,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v9.6 Fast-Sync active hai. CLOB Collateral balance fix aur instant CEO chat dono live hain."
+            "text": "Boss, Stark AI v9.7 Auto-Signature & CLOB Collateral Sync live hai."
         }
     ]
 }
@@ -117,15 +117,31 @@ def get_all_candidate_wallets():
     return list(wallets)
 
 if POLY_PRIVATE_KEY and POLY_FUNDER:
-    try:
-        secure_client = SecureClient.create(
-            private_key=POLY_PRIVATE_KEY,
-            wallet=POLY_FUNDER
-        )
-        found = get_all_candidate_wallets()
-        add_log("CHIEF", f"SecureClient OK | Wallets: {', '.join(w[:10]+'...' for w in found)}")
-    except Exception as e:
-        add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
+    last_init_err = ""
+    for sig_type in (1, 2, 0):
+        try:
+            client_try = SecureClient.create(
+                private_key=POLY_PRIVATE_KEY,
+                wallet=POLY_FUNDER,
+                signature_type=sig_type
+            )
+            bal_info = client_try.get_balance_allowance(asset_type="COLLATERAL")
+            secure_client = client_try
+            found = get_all_candidate_wallets()
+            add_log("CHIEF", f"SecureClient OK (sig_type={sig_type}) | CLOB: {str(bal_info)[:60]} | Wallets: {', '.join(w[:10]+'...' for w in found)}")
+            break
+        except Exception as e:
+            last_init_err = str(e)
+    if not secure_client:
+        try:
+            secure_client = SecureClient.create(
+                private_key=POLY_PRIVATE_KEY,
+                wallet=POLY_FUNDER
+            )
+            found = get_all_candidate_wallets()
+            add_log("CHIEF", f"SecureClient Fallback OK | Wallets: {', '.join(w[:10]+'...' for w in found)}")
+        except Exception as e:
+            add_log("RISK", f"SecureClient Init ERROR: {str(e)} | {last_init_err[:60]}")
 else:
     add_log("RISK", f"ENV CHECK: POLY_PRIVATE_KEY={'SET' if POLY_PRIVATE_KEY else 'MISSING'} | POLY_FUNDER={'SET' if POLY_FUNDER else 'MISSING'}")
 
@@ -506,7 +522,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     return True, stake, "Approved"
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.6 Fast-Sync & Live Desk booted.")
+    add_log("CHIEF", "Stark AI v9.7 Auto-Signature & Live Desk booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
@@ -561,7 +577,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.6 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.7 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -591,7 +607,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
