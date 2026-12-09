@@ -3,7 +3,6 @@ import re
 import json
 import time
 import threading
-from decimal import Decimal
 from datetime import datetime, timezone
 from io import BytesIO
 
@@ -19,7 +18,7 @@ POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.86"))
-POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "auto").strip().lower()
+POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "proxy").strip().lower()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -87,13 +86,13 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v11.7 live hai! Direct EOA (signature_type=0) aur Proxy mode dono ready hain."
+            "text": "Boss, Stark v11.8 live hai! Proxy (st=1) flow aur multi-sig order retry active ho gaya hai."
         }
     ],
 }
 
 clob_direct = None
-active_sig_type = 0
+active_sig_type = 1
 clob_sdk_ver = "none"
 
 
@@ -160,7 +159,7 @@ def get_sig_order():
         return (0,)
     if POLY_EXECUTION_MODE == "proxy":
         return (1, 2, 0)
-    return (0, 1, 2)
+    return (1, 2, 0)
 
 
 def query_clob_balance_all_modes():
@@ -804,7 +803,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v11.7 (EOA + Proxy Mode + 6-Agent Core) started.")
+    add_log("CHIEF", "Stark v11.8 (Proxy Flow + 6-Agent Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
@@ -896,7 +895,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v11.7 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v11.8 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -963,7 +962,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
