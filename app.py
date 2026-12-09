@@ -24,7 +24,7 @@ VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.60"))
 POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
     "Origin": "https://polymarket.com",
     "Referer": "https://polymarket.com/",
@@ -98,6 +98,18 @@ STATE = {
     "locked_orders_usd": 0.00,
     "portfolio_value_usd": 0.00,
     "total_equity_usd": 0.00,
+    "capital_flow": {
+        "cash_ratio_pct": 0.0,
+        "exposure_pct": 0.0,
+        "max_exposure_pct": 65.0,
+        "flow_state": "BALANCED",
+    },
+    "opportunity_guard": {
+        "min_day_opportunities": 1,
+        "min_edge_score": 1.15,
+        "max_exposure_pct": 65.0,
+        "last_decision": "INITIALIZING",
+    },
     "usdc_e_bal": 0.00,
     "usdc_native_bal": 0.00,
     "clob_bal": 0.00,
@@ -125,11 +137,14 @@ STATE = {
     "min_entry_price": 0.05,
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
+    "max_open_positions": 8,
+    "max_orders_per_cycle": 3,
+    "cycle_sleep_sec": 10,
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v12.4...",
+    "diagnostic_note": "Connecting Stark v12.8...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -137,11 +152,15 @@ STATE = {
     "model_consensus": {},
     "active_positions": [],
     "closed_trades": [],
+    "reviewed_loss_keys": [],
+    "reviewed_win_keys": [],
+    "blocked_markets": [],
+    "lessons_learned": [],
     "logs": [],
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v12.4 live hai! Ab aap mujhe deadline bata sakte hain (jaise 'deadline 3 days' ya 'deadline 48 hours') aur main target + time ke hisaab se clear plan banaunga."
+            "text": "Boss, Stark v12.8 live hai! Ab aap chat se hi min_edge_score aur max_exposure_pct live badal sakte hain—jaise 'min edge score 1.35 karo' ya 'max exposure 50% karo'."
         }
     ],
 }
@@ -149,6 +168,8 @@ STATE = {
 clob_direct = None
 active_sig_type = 3
 clob_sdk_ver = "none"
+token_title_cache = {}
+order_lock = threading.Lock()
 
 
 def add_log(agent, msg):
@@ -172,6 +193,30 @@ def push_activity(badge, title, detail, persistent=False):
         else:
             STATE["live_activity_feed"].insert(0, item)
             STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
+
+
+def update_capital_flow_metrics(cash_usd, positions_val, total_eq):
+    if total_eq > 0:
+        cash_pct = round((cash_usd / total_eq) * 100.0, 1)
+        exp_pct = round((positions_val / total_eq) * 100.0, 1)
+    else:
+        cash_pct = 0.0
+        exp_pct = 0.0
+
+    max_exp = float(STATE["opportunity_guard"].get("max_exposure_pct", 65.0) or 65.0)
+    if exp_pct >= max_exp:
+        flow_state = "HIGH_EXPOSURE"
+    elif cash_usd < 1.0:
+        flow_state = "LOW_CASH"
+    else:
+        flow_state = "HEALTHY_FLOW"
+
+    STATE["capital_flow"] = {
+        "cash_ratio_pct": cash_pct,
+        "exposure_pct": exp_pct,
+        "max_exposure_pct": max_exp,
+        "flow_state": flow_state,
+    }
 
 
 def compute_deadline_plan():
@@ -260,7 +305,6 @@ def parse_and_set_deadline(user_msg):
 
     now = datetime.now(timezone.utc)
 
-    # ISO date YYYY-MM-DD
     iso_m = re.search(r"\b(202\d-\d{2}-\d{2})\b", low)
     if iso_m:
         try:
@@ -273,7 +317,6 @@ def parse_and_set_deadline(user_msg):
         except Exception:
             pass
 
-    # Relative duration: e.g. "3 days", "48 hours", "2 weeks"
     rel_m = re.search(r"(\d+(?:\.\d+)?)\s*(days?|day|hours?|hrs?|hr|weeks?|week)\b", low)
     if rel_m:
         val = float(rel_m.group(1))
@@ -324,7 +367,7 @@ def discover_deposit_wallet():
             r = requests.get(
                 f"https://gamma-api.polymarket.com/public-profile?address={signer}",
                 headers=BROWSER_HEADERS,
-                timeout=6,
+                timeout=4,
             )
             if r.status_code == 200:
                 pdata = r.json()
@@ -462,7 +505,7 @@ def run_startup_health_check():
         from web3 import Web3
         w3 = None
         for rpc in POLYGON_RPCS:
-            cand = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 5}))
+            cand = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 4}))
             if cand.is_connected():
                 w3 = cand
                 break
@@ -540,7 +583,7 @@ def read_erc20_balance(wallet_addr, token_addr):
                     "params": [{"to": token_addr, "data": call_data}, "latest"],
                     "id": 1,
                 },
-                timeout=4,
+                timeout=3,
             )
             if r.status_code == 200 and "result" in r.json():
                 hex_val = r.json()["result"]
@@ -558,7 +601,7 @@ def fetch_polymarket_cash_fallback(wallet_addr):
         f"https://gamma-api.polymarket.com/users/{wallet_addr.lower()}",
     ):
         try:
-            r = requests.get(url, headers=BROWSER_HEADERS, timeout=6)
+            r = requests.get(url, headers=BROWSER_HEADERS, timeout=4)
             if r.status_code == 200:
                 js = r.json()
                 if isinstance(js, list) and js:
@@ -577,16 +620,20 @@ def fetch_polymarket_cash_fallback(wallet_addr):
 
 
 def resolve_market_title_by_token(token_id):
+    if token_id in token_title_cache:
+        return token_title_cache[token_id]
     try:
         r = requests.get(
             f"https://gamma-api.polymarket.com/markets?clob_token_ids={token_id}",
             headers=BROWSER_HEADERS,
-            timeout=5,
+            timeout=4,
         )
         if r.status_code == 200:
             arr = r.json()
             if isinstance(arr, list) and arr:
-                return str(arr[0].get("question") or arr[0].get("title") or "")[:46]
+                title = str(arr[0].get("question") or arr[0].get("title") or "")[:46]
+                token_title_cache[token_id] = title
+                return title
     except Exception:
         pass
     return ""
@@ -604,6 +651,106 @@ def update_target_archive_status(total_equity_usd):
     else:
         STATE["surplus_usd"] = 0.0
     compute_deadline_plan()
+
+
+def call_gemini_brain(system_prompt, contents, max_tokens=360):
+    if not GEMINI_API_KEY:
+        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
+    last_err = ""
+    payload = {
+        "systemInstruction": {"parts": [{"text": system_prompt}]},
+        "contents": contents,
+        "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
+    }
+    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
+        try:
+            resp = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
+                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                json=payload,
+                timeout=7,
+            )
+            if resp.status_code == 200:
+                return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
+            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:120]}"
+        except Exception as e:
+            last_err = f"{model_name} -> {str(e)[:80]}"
+    return f"Gemini API Error: {last_err}"
+
+
+def record_win_lesson(trade_rec, win_key):
+    if win_key in STATE["reviewed_win_keys"]:
+        return
+    STATE["reviewed_win_keys"].append(win_key)
+    STATE["reviewed_win_keys"] = STATE["reviewed_win_keys"][-80:]
+    lesson = (
+        f"WIN +${trade_rec['pnl']:.2f} on '{trade_rec['market']}' (Entry ${trade_rec['entry']:.2f} -> Exit ${trade_rec['exit']:.2f}). "
+        f"Keep discipline: lock surplus above ${STATE['target_floor']:.2f}, avoid over-sizing on tail variance, and scale across multiple qualifying setups."
+    )
+    STATE["lessons_learned"].insert(
+        0,
+        {
+            "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "market": trade_rec["market"],
+            "pnl": trade_rec["pnl"],
+            "lesson": lesson,
+        },
+    )
+    STATE["lessons_learned"] = STATE["lessons_learned"][:20]
+    add_log("CHIEF", f"WIN LEARNED on '{trade_rec['market'][:26]}' (+${trade_rec['pnl']:.2f}): protecting target & compounding surplus.")
+
+
+def run_loss_post_mortem(trade_rec, loss_key):
+    if loss_key in STATE["reviewed_loss_keys"]:
+        return
+    STATE["reviewed_loss_keys"].append(loss_key)
+    STATE["reviewed_loss_keys"] = STATE["reviewed_loss_keys"][-80:]
+
+    mkt_key = trade_rec["market"].lower()[:38]
+    if mkt_key and mkt_key not in STATE["blocked_markets"]:
+        STATE["blocked_markets"].append(mkt_key)
+        STATE["blocked_markets"] = STATE["blocked_markets"][-40:]
+
+    old_conf = STATE["min_confidence"]
+    old_cap = STATE["max_entry_price"]
+    if STATE["min_confidence"] < 0.82:
+        STATE["min_confidence"] = round(STATE["min_confidence"] + 0.02, 2)
+    if STATE["max_entry_price"] > 0.28:
+        STATE["max_entry_price"] = round(max(0.28, STATE["max_entry_price"] - 0.02), 2)
+
+    if trade_rec["entry"] >= 0.25:
+        root_cause = "Higher-priced bracket entry faced sharp reversal/settlement miss"
+    elif trade_rec["exit"] <= 0.02:
+        root_cause = "Low-probability weather bracket settled against position (0.00 tail miss)"
+    else:
+        root_cause = "Forecast variance / market price moved against entry before exit"
+
+    fallback_lesson = (
+        f"Loss ${trade_rec['pnl']:.2f} on '{trade_rec['market']}' (Entry ${trade_rec['entry']:.2f} -> Exit ${trade_rec['exit']:.2f}). "
+        f"Cause: {root_cause}. Fix: Conf {int(old_conf*100)}%->{int(STATE['min_confidence']*100)}%, "
+        f"MaxEntry ${old_cap:.2f}->${STATE['max_entry_price']:.2f}, & market cooldown active so same mistake doesn't repeat."
+    )
+
+    ai_note = call_gemini_brain(
+        "You are CHIEF, autonomous CEO of Stark Weather Hedge Fund. In 2 concise Hinglish lines, explain why this trade lost, how the rule was upgraded, and how the same mistake is prevented next time.",
+        [{"role": "user", "parts": [{"text": json.dumps({"trade": trade_rec, "cause_hint": root_cause, "new_conf": STATE["min_confidence"], "new_max_entry": STATE["max_entry_price"]})}]}],
+        max_tokens=180,
+    )
+    lesson_txt = ai_note if (ai_note and not ai_note.startswith("Gemini API Error:") and not ai_note.startswith("ERROR:")) else fallback_lesson
+    trade_rec["loss_reason"] = lesson_txt
+
+    STATE["lessons_learned"].insert(
+        0,
+        {
+            "time": datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC"),
+            "market": trade_rec["market"],
+            "pnl": trade_rec["pnl"],
+            "lesson": lesson_txt,
+        },
+    )
+    STATE["lessons_learned"] = STATE["lessons_learned"][:20]
+    add_log("CHIEF", f"POST-MORTEM DONE on '{trade_rec['market'][:26]}' (PnL ${trade_rec['pnl']:.2f}): {lesson_txt[:85]}")
+    push_activity("POST-MORTEM", f"Loss Analyzed & Rule Upgraded: {trade_rec['market'][:32]}", lesson_txt, persistent=True)
 
 
 def sync_stark7200_portfolio():
@@ -632,7 +779,7 @@ def sync_stark7200_portfolio():
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
             headers=BROWSER_HEADERS,
-            timeout=8,
+            timeout=6,
         )
         if resp.status_code == 200:
             items = extract_v2_list(resp.json())
@@ -748,6 +895,7 @@ def sync_stark7200_portfolio():
     STATE["locked_orders_usd"] = round(locked_orders_val, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = total_eq
+    update_capital_flow_metrics(raw_live_cash, positions_val, total_eq)
     update_target_archive_status(total_eq)
 
     STATE["active_positions"] = combined_active
@@ -759,9 +907,12 @@ def sync_stark7200_portfolio():
     tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${max(0.0, round(STATE['target_floor'] - total_eq, 2)):.2f}"
     dl_plan = STATE.get("deadline_plan", {})
     dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "DL:NONE"
+    cf = STATE.get("capital_flow", {})
+    cf_tag = f"FLOW:{cf.get('flow_state')}(Exp:{cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
+    edge_tag = f"EDGE>={STATE['opportunity_guard'].get('min_edge_score')}"
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
-        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}) | "
+        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
         f"AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
     )
 
@@ -769,7 +920,7 @@ def sync_stark7200_portfolio():
         c_resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=CLOSED",
             headers=BROWSER_HEADERS,
-            timeout=8,
+            timeout=6,
         )
         if c_resp.status_code == 200:
             clean_closed = []
@@ -811,17 +962,24 @@ def sync_stark7200_portfolio():
                 if stake == 0.0 and pnl < 0:
                     stake = round(abs(pnl), 2)
 
-                clean_closed.append(
-                    {
-                        "timestamp": ts,
-                        "market": title,
-                        "entry": avg_p,
-                        "exit": exit_p,
-                        "stake": stake,
-                        "pnl": pnl,
-                        "loss_reason": "",
-                    }
-                )
+                rec = {
+                    "timestamp": ts,
+                    "market": title,
+                    "entry": avg_p,
+                    "exit": exit_p,
+                    "stake": stake,
+                    "pnl": pnl,
+                    "loss_reason": "",
+                }
+                if pnl < 0:
+                    run_loss_post_mortem(rec, f"{dedup_key}:{ts}:{pnl}")
+                    rec["loss_reason"] = next(
+                        (x["lesson"] for x in STATE["lessons_learned"] if x["market"] == title and x["pnl"] == pnl),
+                        "",
+                    )
+                elif pnl > 0:
+                    record_win_lesson(rec, f"{dedup_key}:{ts}:{pnl}")
+                clean_closed.append(rec)
             STATE["closed_trades"] = clean_closed
     except Exception as e:
         add_log("RISK", f"Closed positions sync err: {str(e)[:80]}")
@@ -980,31 +1138,6 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
-def call_gemini_brain(system_prompt, contents, max_tokens=360):
-    if not GEMINI_API_KEY:
-        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
-    last_err = ""
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents,
-        "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
-    }
-    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
-        try:
-            resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-                json=payload,
-                timeout=8,
-            )
-            if resp.status_code == 200:
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:120]}"
-        except Exception as e:
-            last_err = f"{model_name} -> {str(e)[:80]}"
-    return f"Gemini API Error: {last_err}"
-
-
 def ask_chief_ceo_brain(user_msg):
     cmd = user_msg.lower()
     nums = re.findall(r"\d+(?:\.\d+)?", cmd)
@@ -1013,6 +1146,24 @@ def ask_chief_ceo_brain(user_msg):
     dl_note = parse_and_set_deadline(user_msg)
     if dl_note:
         action_notes.append(dl_note)
+
+    if ("edge score" in cmd or "min_edge_score" in cmd) and nums:
+        new_es = max(0.25, min(5.0, float(nums[0])))
+        STATE["opportunity_guard"]["min_edge_score"] = round(new_es, 2)
+        action_notes.append(f"min_edge_score updated to {STATE['opportunity_guard']['min_edge_score']:.2f}")
+        add_log("CHIEF", f"Live rule update: min_edge_score = {STATE['opportunity_guard']['min_edge_score']:.2f}")
+
+    if ("max exposure" in cmd or "max_exposure" in cmd or "exposure" in cmd) and nums:
+        new_exp = max(10.0, min(95.0, float(nums[0])))
+        STATE["opportunity_guard"]["max_exposure_pct"] = round(new_exp, 1)
+        STATE["capital_flow"]["max_exposure_pct"] = round(new_exp, 1)
+        update_capital_flow_metrics(
+            STATE.get("treasury_pusd", 0.0),
+            STATE.get("portfolio_value_usd", 0.0),
+            STATE.get("total_equity_usd", 0.0),
+        )
+        action_notes.append(f"max_exposure_pct updated to {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
+        add_log("CHIEF", f"Live rule update: max_exposure_pct = {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
 
     if "target" in cmd and nums:
         new_t = float(nums[0])
@@ -1041,6 +1192,8 @@ def ask_chief_ceo_brain(user_msg):
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
         "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"]},
+        "capital_flow": STATE["capital_flow"],
+        "opportunity_guard": STATE["opportunity_guard"],
         "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
@@ -1050,6 +1203,8 @@ def ask_chief_ceo_brain(user_msg):
         "surplus_usd": STATE["surplus_usd"],
         "deadline_label": STATE["deadline_label"],
         "deadline_plan": plan,
+        "lessons_learned": STATE["lessons_learned"][:4],
+        "blocked_markets_count": len(STATE["blocked_markets"]),
         "active_positions": STATE["active_positions"],
         "order_alerts": STATE["order_alerts"][:6],
         "closed_trades": STATE["closed_trades"][:5],
@@ -1059,7 +1214,7 @@ def ask_chief_ceo_brain(user_msg):
     system_prompt = (
         "You are CHIEF, the autonomous AI CEO of Stark Weather Hedge Fund on Polymarket. "
         "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`. "
-        "Whenever a deadline or target is set or asked about, give a clear time-bound action plan showing: time left, dollar gap to target, required daily/hourly pace, mode/risk posture, and asymmetric 3x-10x+ Post-Only execution."
+        "Confirm any live rule changes (min_edge_score, max_exposure_pct, target, deadline, mode) and explain their impact clearly."
     )
 
     history = []
@@ -1076,7 +1231,7 @@ def ask_chief_ceo_brain(user_msg):
 
 
 def agent_scan_weather_markets():
-    add_log("SCAN", "Crawling Polymarket Gamma API for 3x-10x+ weather opportunities...")
+    add_log("SCAN", "Fast-crawling Polymarket Gamma API for multiple 3x-10x+ weather opportunities...")
     markets = []
     seen_ids = set()
     urls = [
@@ -1086,7 +1241,7 @@ def agent_scan_weather_markets():
     ]
     for url in urls:
         try:
-            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=8)
+            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=5)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -1109,12 +1264,37 @@ def agent_scan_weather_markets():
     return markets
 
 
+def _fetch_single_station_forecast(st):
+    try:
+        url = (
+            f"https://api.open-meteo.com/v1/forecast?latitude={st['lat']}&longitude={st['lon']}"
+            f"&daily=temperature_2m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless"
+            f"&timezone=auto&forecast_days=3"
+        )
+        r = requests.get(url, timeout=4).json().get("daily", {})
+        t_ecmwf = r.get("temperature_2m_max_ecmwf_ifs025", [None, None])[1]
+        t_gfs = r.get("temperature_2m_max_gfs_seamless", [None, None])[1]
+        t_icon = r.get("temperature_2m_max_icon_seamless", [None, None])[1]
+        vals = [v for v in (t_ecmwf, t_gfs, t_icon) if v is not None]
+        if vals:
+            spread = round(max(vals) - min(vals), 1)
+            agreement = max(0.68, round(1.0 - (spread * 0.05), 2))
+            return st["city"].lower(), {
+                "mean_max_c": round(sum(vals) / len(vals), 1),
+                "spread": spread,
+                "confidence": agreement,
+            }
+    except Exception:
+        pass
+    return None
+
+
 def agent_update_models_and_metar():
-    add_log("METAR", "Fetching live AviationWeather METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
+    add_log("METAR", "Parallel-fetching METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
     icaos = ",".join(s["icao"] for s in AIRPORT_STATIONS)
     try:
         m_resp = requests.get(
-            f"https://aviationweather.gov/api/data/metar?ids={icaos}&format=json", timeout=6
+            f"https://aviationweather.gov/api/data/metar?ids={icaos}&format=json", timeout=4
         )
         if m_resp.status_code == 200:
             for obs in m_resp.json():
@@ -1125,32 +1305,28 @@ def agent_update_models_and_metar():
     except Exception:
         pass
 
+    threads = []
+    results = []
+    lock = threading.Lock()
+
+    def _worker(station):
+        res = _fetch_single_station_forecast(station)
+        if res:
+            with lock:
+                results.append(res)
+
     for st in AIRPORT_STATIONS:
-        try:
-            url = (
-                f"https://api.open-meteo.com/v1/forecast?latitude={st['lat']}&longitude={st['lon']}"
-                f"&daily=temperature_2m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless"
-                f"&timezone=auto&forecast_days=3"
-            )
-            r = requests.get(url, timeout=6).json().get("daily", {})
-            t_ecmwf = r.get("temperature_2m_max_ecmwf_ifs025", [None, None])[1]
-            t_gfs = r.get("temperature_2m_max_gfs_seamless", [None, None])[1]
-            t_icon = r.get("temperature_2m_max_icon_seamless", [None, None])[1]
-            vals = [v for v in (t_ecmwf, t_gfs, t_icon) if v is not None]
-            if vals:
-                spread = round(max(vals) - min(vals), 1)
-                agreement = max(0.68, round(1.0 - (spread * 0.05), 2))
-                STATE["model_consensus"][st["city"].lower()] = {
-                    "mean_max_c": round(sum(vals) / len(vals), 1),
-                    "spread": spread,
-                    "confidence": agreement,
-                }
-        except Exception:
-            continue
+        t = threading.Thread(target=_worker, args=(st,), daemon=True)
+        t.start()
+        threads.append(t)
+    for t in threads:
+        t.join(timeout=5)
+
+    for k, v in results:
+        STATE["model_consensus"][k] = v
 
 
 def evaluate_weather_edge(question, yes_price):
-    add_log("MODELS", f"Evaluating consensus & multiple for: {question[:36]}...")
     q_low = question.lower()
     base_conf = 0.72
     matched_city = "Global"
@@ -1166,29 +1342,33 @@ def evaluate_weather_edge(question, yes_price):
     return matched_city, adj_conf, ev
 
 
-def agent_risk_and_size(yes_price, ai_conf, ev):
+def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
     payout_mult = round(1.0 / max(yes_price, 0.01), 1)
-    add_log("RISK", f"Checking {payout_mult}x | EV +{ev}x | Conf {int(ai_conf*100)}% (Rules: >=68%, Max $0.42)...")
+    add_log("RISK", f"Checking {payout_mult}x | EV +{ev}x | Conf {int(ai_conf*100)}% (Rules: >={int(STATE['min_confidence']*100)}%, Max ${STATE['max_entry_price']:.2f})...")
     if ai_conf < STATE["min_confidence"]:
         return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
     if ev < STATE["min_ev"]:
         return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
 
-    add_log("SIZE", "Calculating Vault-Lock + Kelly compound stake...")
-    bal = STATE["treasury_pusd"]
+    add_log("SIZE", "Calculating Capital-Flow-Aware + Vault-Lock stake...")
+    bal = float(STATE["treasury_pusd"] if available_cash_override is None else available_cash_override)
     tgt = STATE["target_floor"]
     update_target_archive_status(STATE.get("total_equity_usd", bal))
+
+    cf = STATE.get("capital_flow", {})
+    if cf.get("flow_state") == "HIGH_EXPOSURE":
+        return False, 0.0, f"Exposure {cf.get('exposure_pct')}% >= cap {cf.get('max_exposure_pct')}%"
 
     min_order_cost = round(5.0 * yes_price, 2)
     if STATE["vault_locked"]:
         surplus = round(max(0.0, STATE.get("total_equity_usd", bal) - tgt), 2)
         if surplus < 0.50:
             return False, 0.0, "Target archived & Vault-Lock active: surplus < $0.50"
-        stake = min(15.0, round(surplus * 0.35, 2))
+        stake = min(12.0, round(surplus * 0.25, 2))
     else:
-        pct = (0.15 if payout_mult >= 7.0 else 0.25) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15
+        pct = (0.12 if payout_mult >= 7.0 else 0.18) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
         stake = max(min_order_cost, round(bal * pct, 2))
-        stake = min(stake, round(bal * 0.85, 2), 6.0)
+        stake = min(stake, round(bal * 0.45, 2), 6.0)
 
     if bal < min_order_cost or stake < min_order_cost:
         return False, 0.0, f"Bal ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
@@ -1196,8 +1376,8 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 
 def stark_ai_worker():
-    time.sleep(2)
-    add_log("CHIEF", "Stark v12.4 (Deadline Planner + Real-Time Withdraw Balance) booting...")
+    time.sleep(1.5)
+    add_log("CHIEF", "Stark v12.8 (Live Chat Edge/Exposure Controls + Capital Flow Guard) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1229,16 +1409,20 @@ def stark_ai_worker():
 
                 sync_stark7200_portfolio()
 
-                if time.time() - last_weather_sync > 600:
+                if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
                 weather_markets = agent_scan_weather_markets()
                 candidates = []
-                placed_order = False
+                orders_placed_this_cycle = 0
+                running_cash_budget = float(STATE["treasury_pusd"])
 
                 for m in weather_markets:
                     question = m.get("question", "")
+                    q_key = question.lower()[:38]
+                    if q_key and any(b in q_key for b in STATE["blocked_markets"]):
+                        continue
                     raw_tokens = m.get("clobTokenIds", "[]")
                     raw_prices = m.get("outcomePrices", "[]")
                     tokens = json.loads(raw_tokens) if isinstance(raw_tokens, str) else raw_tokens
@@ -1271,63 +1455,102 @@ def stark_ai_worker():
                     for c in candidates
                 ]
 
-                for c in candidates:
-                    if (
-                        not placed_order
-                        and clob_direct is not None
-                        and STATE["live_trading_active"]
-                        and c["token_yes"] not in bought_tokens
-                        and len(STATE["active_positions"]) < 6
-                        and STATE["treasury_pusd"] >= 0.50
-                    ):
-                        approved, stake, reason = agent_risk_and_size(c["yes_price"], c["ai_conf"], c["ev"])
-                        if not approved:
+                guard = STATE["opportunity_guard"]
+                cf = STATE["capital_flow"]
+                min_score_req = float(guard.get("min_edge_score", 1.15))
+                top_score = candidates[0]["score"] if candidates else 0.0
+                enough_opps = len(candidates) >= int(guard.get("min_day_opportunities", 1))
+                strong_edge = top_score >= min_score_req
+
+                if not enough_opps or not strong_edge:
+                    guard["last_decision"] = (
+                        f"SKIP_LOW_OPP(count={len(candidates)},top_score={top_score},req={min_score_req})"
+                    )
+                    add_log(
+                        "RISK",
+                        f"Opportunity guard active: {len(candidates)} setups, top score {top_score} < {min_score_req}. Skipping random trades.",
+                    )
+                elif cf.get("flow_state") == "HIGH_EXPOSURE":
+                    guard["last_decision"] = f"SKIP_CAPITAL_FLOW({cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
+                    add_log(
+                        "SIZE",
+                        f"Capital flow guard: exposure {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}%. Holding cash.",
+                    )
+                else:
+                    guard["last_decision"] = f"EXECUTE_READY(count={len(candidates)},top_score={top_score})"
+                    for c in candidates:
+                        if orders_placed_this_cycle >= STATE["max_orders_per_cycle"]:
+                            break
+                        if c["score"] < min_score_req:
                             continue
-                        shares = max(5.0, round(stake / c["yes_price"], 2))
-                        limit_bid = max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"]
-                        order_val = round(shares * limit_bid, 2)
-                        add_log(
-                            "FILLS",
-                            f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
-                        )
-                        res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
-                        bought_tokens.add(c["token_yes"])
-                        placed_order = True
+                        if (
+                            clob_direct is not None
+                            and STATE["live_trading_active"]
+                            and c["token_yes"] not in bought_tokens
+                            and (len(STATE["active_positions"]) + orders_placed_this_cycle) < STATE["max_open_positions"]
+                            and running_cash_budget >= 0.50
+                        ):
+                            approved, stake, reason = agent_risk_and_size(
+                                c["yes_price"], c["ai_conf"], c["ev"], available_cash_override=running_cash_budget
+                            )
+                            if not approved:
+                                continue
+                            shares = max(5.0, round(stake / c["yes_price"], 2))
+                            limit_bid = max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"]
+                            order_val = round(shares * limit_bid, 2)
+                            if order_val > running_cash_budget:
+                                continue
 
-                        STATE["session_orders"].insert(
-                            0,
-                            {
-                                "token_id": c["token_yes"],
-                                "status_tag": "OPEN LIMIT",
-                                "market": f"{c['question'][:40]} (YES)",
-                                "shares": round(shares, 1),
-                                "entry_price": round(limit_bid, 2),
-                                "current_price": round(limit_bid, 2),
-                                "stake": order_val,
-                                "value": order_val,
-                                "target": STATE["auto_tp_price"],
-                                "unrealized_pnl": 0.0,
-                            },
-                        )
+                            with order_lock:
+                                add_log(
+                                    "FILLS",
+                                    f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
+                                )
+                                res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
 
-                        push_activity(
-                            "LIMIT ORDER PLACED",
-                            f"BUY {shares} shares @ ${limit_bid:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
-                            f"{c['question']} | Resp: {str(res)[:65]}",
-                            persistent=True,
-                        )
-                        add_log("FILLS", f"LIMIT ORDER PLACED: {str(res)[:70]}")
-                        sync_stark7200_portfolio()
-                        break
+                            bought_tokens.add(c["token_yes"])
+                            orders_placed_this_cycle += 1
+                            running_cash_budget = round(max(0.0, running_cash_budget - order_val), 2)
 
-                sample_txt = ", ".join(in_band_list[:2]) if in_band_list else "No weather brackets in $0.05-$0.42 band right now"
+                            STATE["session_orders"].insert(
+                                0,
+                                {
+                                    "token_id": c["token_yes"],
+                                    "status_tag": "OPEN LIMIT",
+                                    "market": f"{c['question'][:40]} (YES)",
+                                    "shares": round(shares, 1),
+                                    "entry_price": round(limit_bid, 2),
+                                    "current_price": round(limit_bid, 2),
+                                    "stake": order_val,
+                                    "value": order_val,
+                                    "target": STATE["auto_tp_price"],
+                                    "unrealized_pnl": 0.0,
+                                },
+                            )
+
+                            push_activity(
+                                "LIMIT ORDER PLACED",
+                                f"BUY {shares} shares @ ${limit_bid:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
+                                f"{c['question']} | Resp: {str(res)[:65]}",
+                                persistent=True,
+                            )
+                            add_log("FILLS", f"LIMIT ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
+
+                if orders_placed_this_cycle > 0:
+                    sync_stark7200_portfolio()
+
+                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "No strong weather brackets right now (no random trade)"
                 if not STATE["live_trading_active"]:
                     hc_errs = "; ".join(STATE["health_check"].get("errors", []))
                     status_reason = f"Found {len(in_band_list)} setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
+                elif not enough_opps or not strong_edge:
+                    status_reason = f"Low-Opp Guard: {len(in_band_list)} setups (top {top_score} < {min_score_req}) -> No random trade"
+                elif cf.get("flow_state") == "HIGH_EXPOSURE":
+                    status_reason = f"Exposure {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}% -> Capital flow hold"
                 elif STATE["treasury_pusd"] < 0.50:
                     status_reason = f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
                 else:
-                    status_reason = f"Found {len(in_band_list)} setups ($0.05-$0.42)"
+                    status_reason = f"Found {len(in_band_list)} setups | Placed {orders_placed_this_cycle} this cycle"
 
                 push_activity(
                     "LIVE SCAN",
@@ -1339,21 +1562,21 @@ def stark_ai_worker():
                 tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f}"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups) | AvailWithdraw: ${STATE['available_to_withdraw_usd']:.2f} | Target: {tgt_state}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | {guard['last_decision']} | Target: {tgt_state}",
                 )
             except Exception as e:
                 err_str = str(e)
                 add_log("RISK", f"Order/Cycle err: {err_str[:140]}")
                 push_activity("ORDER ERR", "CLOB Order Response", err_str[:140], persistent=True)
 
-        time.sleep(25)
+        time.sleep(STATE["cycle_sleep_sec"])
 
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v12.4 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v12.8 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -1419,7 +1642,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -1432,7 +1655,7 @@ DASHBOARD_HTML = """
     <div class="kpi"><small>AVAILABLE TO WITHDRAW (LIVE)</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
     <div class="kpi"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small id="deadlineLbl">DEADLINE PACE</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Not Set</strong></div>
+    <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Edge>=1.15 | Max65%</strong></div>
   </div>
 
   <div class="main-grid">
@@ -1532,7 +1755,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="e.g. deadline 3 days, target 200 plan do..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="e.g. min edge score 1.35 ya max exposure 50% karo..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -1628,14 +1851,11 @@ async function refresh() {
   document.getElementById('targetLbl').innerText = d.vault_locked ? 'TARGET ARCHIVED (LOCKED)' : 'OWNER TARGET FLOOR';
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2) + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
 
-  const dl = d.deadline_plan || {};
-  if (dl.has_deadline) {
-    document.getElementById('deadlineLbl').innerText = `DEADLINE (${dl.hours_left}h LEFT)`;
-    document.getElementById('deadlinePace').innerText = `+$${(dl.req_per_day_usd || 0).toFixed(2)}/d (Gap $${(dl.gap_usd || 0).toFixed(2)})`;
-  } else {
-    document.getElementById('deadlineLbl').innerText = 'DEADLINE PACE';
-    document.getElementById('deadlinePace').innerText = `Not Set (Gap $${(dl.gap_usd || 0).toFixed(2)})`;
-  }
+  const og = d.opportunity_guard || {};
+  const minEdge = (og.min_edge_score !== undefined ? og.min_edge_score : 1.15).toFixed(2);
+  const maxExp = (og.max_exposure_pct !== undefined ? og.max_exposure_pct : 65.0).toFixed(0);
+  document.getElementById('deadlineLbl').innerText = 'EDGE & EXPOSURE GUARD';
+  document.getElementById('deadlinePace').innerText = `Edge>=${minEdge} | Max ${maxExp}%`;
 
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
   highlightAgentVisual(d.active_agent);
@@ -1671,7 +1891,7 @@ async function refresh() {
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
       <td class="num">$${p.target.toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying Post-Only limit entries...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for strong, non-random Post-Only entries...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
