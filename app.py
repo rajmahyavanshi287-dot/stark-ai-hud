@@ -13,7 +13,7 @@ from flask import Flask, jsonify, request, send_file, render_template_string
 
 app = Flask(__name__)
 
-# --- ENVIRONMENT VARIABLES & DEPOSIT WALLET CONFIG ---
+# --- ENVIRONMENT VARIABLES & WALLET CONFIG (STARK-EOA) ---
 DEFAULT_DEPOSIT_WALLET = "0x28BF94DD1875e512C3CFcafEC04D65AB867398FD"
 POLY_FUNDER_ADDRESS = os.getenv("POLY_FUNDER_ADDRESS", DEFAULT_DEPOSIT_WALLET).strip()
 PROXY_WALLET = POLY_FUNDER_ADDRESS
@@ -147,7 +147,7 @@ STATE = {
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v13.2...",
+    "diagnostic_note": "Connecting Stark-EOA desk...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -163,7 +163,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v13.2 live hai! Exact target parsing, vault lock reset, aur chat rule controls ab sahi tarike se kaam kar rahe hain."
+            "text": "Boss, Stark-EOA desk live hai! Target parsing, vault lock reset, order sync, aur chat controls ab sahi tarike se kaam kar rahe hain."
         }
     ],
 }
@@ -508,7 +508,7 @@ def init_direct_clob():
                 active_sig_type = st
                 STATE["clob_mode"] = f"clob-{sdk_ver}-st{st}"
                 bal, _ = query_clob_balance_all_modes()
-                add_log("CHIEF", f"Deposit ClobClient {sdk_ver} OK (st={st}, funder={PROXY_WALLET[:10]}..) | CLOB=${bal:.2f}")
+                add_log("CHIEF", f"Stark-EOA ClobClient {sdk_ver} OK (st={st}, funder={PROXY_WALLET[:10]}..) | CLOB=${bal:.2f}")
                 return
             except Exception as e:
                 last_err = f"s{st}:{str(e)[:55]}"
@@ -694,7 +694,8 @@ def update_target_archive_status(total_equity_usd):
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=360):
-    if not GEMINI_API_KEY:
+    api_key = (os.getenv("GEMINI_API_KEY") or GEMINI_API_KEY or "").strip()
+    if not api_key:
         return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
     last_err = ""
     payload = {
@@ -702,19 +703,31 @@ def call_gemini_brain(system_prompt, contents, max_tokens=360):
         "contents": contents,
         "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
     }
-    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
+    models_to_try = (
+        "gemini-3.1-flash-lite-preview",
+        "gemini-3-flash-preview",
+        "gemini-2.5-flash-lite",
+    )
+    for model_name in models_to_try:
         try:
             resp = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
+                headers={"Content-Type": "application/json", "x-goog-api-key": api_key},
                 json=payload,
-                timeout=7,
+                timeout=12,
             )
             if resp.status_code == 200:
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:120]}"
+                data = resp.json()
+                cands = data.get("candidates") or []
+                if cands:
+                    parts = (cands[0].get("content") or {}).get("parts") or []
+                    if parts and parts[0].get("text"):
+                        return parts[0]["text"].strip()
+            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:140]}"
+            add_log("RISK", f"Gemini fallback {last_err}")
         except Exception as e:
-            last_err = f"{model_name} -> {str(e)[:80]}"
+            last_err = f"{model_name} -> {str(e)[:100]}"
+            add_log("RISK", f"Gemini net err {last_err}")
     return f"Gemini API Error: {last_err}"
 
 
@@ -793,7 +806,7 @@ def run_loss_post_mortem(trade_rec, loss_key):
     push_activity("POST-MORTEM", f"Loss Analyzed & Rule Upgraded: {trade_rec['market'][:32]}", lesson_txt, persistent=True)
 
 
-def sync_stark7200_portfolio():
+def sync_stark_eoa_portfolio():
     get_signer_address()
     track_wallet = PROXY_WALLET
 
@@ -923,9 +936,12 @@ def sync_stark7200_portfolio():
         except Exception:
             pass
 
+    now_ts = time.time()
+    kept_session = []
     for so in STATE["session_orders"]:
         tid = so.get("token_id", "")
-        if tid and tid not in seen_tokens:
+        created_at = float(so.get("created_ts", now_ts) or now_ts)
+        if tid and tid not in seen_tokens and (now_ts - created_at) <= 90:
             entry_p = float(so.get("entry_price", 0) or 0)
             live_px = fetch_live_token_price(tid, entry_p)
             val = round(float(so.get("value", 0)), 2)
@@ -936,6 +952,8 @@ def sync_stark7200_portfolio():
             row_copy["unrealized_pnl"] = 0.0
             combined_active.append(row_copy)
             seen_tokens.add(tid)
+            kept_session.append(so)
+    STATE["session_orders"] = kept_session
 
     raw_live_cash = max(clob_usd, onchain_usd, api_cash)
     cash_source = "LiveAPI"
@@ -972,7 +990,7 @@ def sync_stark7200_portfolio():
     edge_tag = f"EDGE>={STATE['opportunity_guard'].get('min_edge_score')}"
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
-        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
+        f"Stark-EOA(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
         f"LivePnL=${live_pnl_sum:+.2f} | AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f}"
     )
 
@@ -1053,7 +1071,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
     if amount_usd <= 0:
         return False, "Amount must be greater than $0."
 
-    sync_stark7200_portfolio()
+    sync_stark_eoa_portfolio()
     avail = float(STATE.get("available_to_withdraw_usd", 0.0) or 0.0)
     if avail > 0 and amount_usd > avail + 0.01:
         return False, f"Amount ${amount_usd:.2f} exceeds Available to Withdraw ${avail:.2f}."
@@ -1157,7 +1175,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         add_log("FILLS", f"METAMASK WITHDRAWAL SENT: ${amount_usd:.2f} {token_choice} -> {to_address[:10]}.. | Tx: {tx_hex[:16]}..")
         push_activity("WITHDRAW", f"Sent ${amount_usd:.2f} {token_choice} to MetaMask", f"To: {to_address} | Tx: {tx_hex}", persistent=True)
         time.sleep(2)
-        sync_stark7200_portfolio()
+        sync_stark_eoa_portfolio()
         return True, f"https://polygonscan.com/tx/{tx_hex}"
     except Exception as e:
         err_msg = str(e)
@@ -1256,13 +1274,14 @@ def ask_chief_ceo_brain(user_msg):
 
     if action_notes:
         try:
-            sync_stark7200_portfolio()
+            sync_stark_eoa_portfolio()
         except Exception:
             pass
 
     plan = compute_deadline_plan()
 
     live_context = {
+        "account_label": "Stark-EOA",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
@@ -1290,13 +1309,15 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the autonomous AI CEO of Stark Weather Hedge Fund on Polymarket. "
+        "You are CHIEF, the autonomous AI CEO of Stark-EOA Weather Hedge Fund on Polymarket. "
         "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`. "
         "Confirm any live rule changes (min_edge_score, max_exposure_pct, target, deadline, mode) and explain their impact clearly."
     )
 
     history = []
     for m in STATE["ceo_chat"][-4:]:
+        if m.get("text", "").startswith(("Gemini API Error:", "ERROR:")):
+            continue
         role = "user" if m["role"] == "owner" else "model"
         history.append({"role": role, "parts": [{"text": m["text"]}]})
     history.append(
@@ -1453,9 +1474,9 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
     return True, stake, "Approved"
 
 
-def stark_ai_worker():
+def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark v13.2 (Exact Target Parsing + Vault Lock Reset + Real-Time Live P/L) booting...")
+    add_log("CHIEF", "Stark-EOA desk booting (Exact Target Parsing + Vault Lock Reset + Order Sync + Multi-Trade Guard + Live P/L)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1467,10 +1488,10 @@ def stark_ai_worker():
     else:
         add_log("CHIEF", f"Startup Health Check passed! Live Trading Active = {STATE['live_trading_active']}")
 
-    sync_stark7200_portfolio()
+    sync_stark_eoa_portfolio()
     push_activity(
         "WALLET SYNC",
-        f"Stark Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
+        f"Stark-EOA Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -1485,7 +1506,8 @@ def stark_ai_worker():
                     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
                     last_health_sync = time.time()
 
-                sync_stark7200_portfolio()
+                sync_stark_eoa_portfolio()
+                bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
 
                 if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
@@ -1594,6 +1616,7 @@ def stark_ai_worker():
                                 0,
                                 {
                                     "token_id": c["token_yes"],
+                                    "created_ts": time.time(),
                                     "status_tag": "OPEN LIMIT",
                                     "market": f"{c['question'][:40]} (YES)",
                                     "shares": round(shares, 1),
@@ -1615,7 +1638,7 @@ def stark_ai_worker():
                             add_log("FILLS", f"LIMIT ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
 
                 if orders_placed_this_cycle > 0:
-                    sync_stark7200_portfolio()
+                    sync_stark_eoa_portfolio()
 
                 sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "No strong weather brackets right now (no random trade)"
                 if not STATE["live_trading_active"]:
@@ -1654,7 +1677,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v13.2 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK-EOA — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     * { box-sizing: border-box; }
     html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
@@ -1738,7 +1761,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK-EOA // SELF-EVOLVING 6-AGENT DESK</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -2085,7 +2108,7 @@ def get_state():
 @app.route("/api/sync_now", methods=["POST"])
 def api_sync_now():
     run_startup_health_check()
-    sync_stark7200_portfolio()
+    sync_stark_eoa_portfolio()
     return jsonify({"ok": True})
 
 
@@ -2139,7 +2162,7 @@ def download_tax():
     return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
 
 
-threading.Thread(target=stark_ai_worker, daemon=True).start()
+threading.Thread(target=stark_eoa_worker, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
