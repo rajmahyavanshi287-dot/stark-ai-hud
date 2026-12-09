@@ -3,6 +3,7 @@ import re
 import json
 import time
 import threading
+import traceback
 from decimal import Decimal
 from datetime import datetime, timezone
 from io import BytesIO
@@ -10,12 +11,6 @@ from io import BytesIO
 import requests
 import openpyxl
 from flask import Flask, jsonify, request, send_file, render_template_string
-from polymarket import PublicClient, SecureClient
-
-try:
-    from eth_account import Account
-except Exception:
-    Account = None
 
 app = Flask(__name__)
 
@@ -73,7 +68,7 @@ STATE = {
     "auto_tp_price": 0.72,
     "active_funded_wallet": POLY_FUNDER or "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639",
     "linked_wallets": [],
-    "diagnostic_note": "Syncing funded wallet...",
+    "diagnostic_note": "Booting safe background engine...",
     "owner_ideas": [],
     "lessons_learned": [],
     "metar_snapshot": {},
@@ -84,7 +79,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v10.0 live hai! Funded wallet sync, micro-sprint sizing, aur CEO brain sab active hain."
+            "text": "Boss, Stark AI v10.1 Crash-Proof Desk live hai. Main abhi aapke wallet aur positions ko sync kar raha hoon."
         }
     ]
 }
@@ -97,7 +92,7 @@ def add_log(agent, msg):
     STATE["logs"] = STATE["logs"][:120]
     print(entry, flush=True)
 
-public_client = PublicClient()
+public_client = None
 secure_client = None
 
 def get_all_candidate_wallets():
@@ -108,18 +103,19 @@ def get_all_candidate_wallets():
         if kw.startswith("0x") and len(kw) == 42:
             wallets.add(kw)
 
-    if POLY_PRIVATE_KEY and Account:
-        try:
+    try:
+        from eth_account import Account
+        if POLY_PRIVATE_KEY:
             pk = POLY_PRIVATE_KEY if POLY_PRIVATE_KEY.startswith("0x") else "0x" + POLY_PRIVATE_KEY
             acct = Account.from_key(pk)
             if acct.address:
                 wallets.add(acct.address)
-        except Exception:
-            pass
+    except Exception:
+        pass
 
     for w in list(wallets):
         try:
-            r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=6)
+            r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=5)
             if r.status_code == 200:
                 pdata = r.json()
                 for key in ("proxyWallet", "address", "baseAddress"):
@@ -132,24 +128,23 @@ def get_all_candidate_wallets():
     STATE["linked_wallets"] = sorted(list(wallets))
     return STATE["linked_wallets"]
 
-def init_secure_client_for_wallet(wallet_addr):
-    global secure_client
-    if not POLY_PRIVATE_KEY:
-        return
+def init_sdks_safely(wallet_addr):
+    global public_client, secure_client
     try:
-        secure_client = SecureClient.create(
-            private_key=POLY_PRIVATE_KEY,
-            wallet=wallet_addr
-        )
-        STATE["active_funded_wallet"] = wallet_addr
-        add_log("CHIEF", f"SecureClient bound to wallet {wallet_addr[:10]}...")
+        from polymarket import PublicClient, SecureClient
+        if public_client is None:
+            public_client = PublicClient()
+        if POLY_PRIVATE_KEY:
+            secure_client = SecureClient.create(
+                private_key=POLY_PRIVATE_KEY,
+                wallet=wallet_addr
+            )
+            STATE["active_funded_wallet"] = wallet_addr
+            add_log("CHIEF", f"SDK Authenticated for wallet {wallet_addr[:10]}...")
+        else:
+            add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables")
     except Exception as e:
-        add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
-
-if POLY_PRIVATE_KEY:
-    init_secure_client_for_wallet(STATE["active_funded_wallet"])
-else:
-    add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
+        add_log("RISK", f"SDK Init Warning: {str(e)[:120]}")
 
 def query_clob_collateral_usd():
     if not secure_client:
@@ -207,7 +202,7 @@ def sync_live_wallet_balance():
                             "params": [{"to": token_addr, "data": call_data}, "latest"],
                             "id": 1
                         },
-                        timeout=6
+                        timeout=5
                     )
                     if r.status_code == 200 and "result" in r.json():
                         hex_val = r.json()["result"]
@@ -231,12 +226,12 @@ def sync_live_wallet_balance():
         details.append(f"CLOB=${clob_usd:.2f}")
 
     if best_bal > 0 and best_wallet != STATE["active_funded_wallet"]:
-        init_secure_client_for_wallet(best_wallet)
+        init_sdks_safely(best_wallet)
 
     if fetched_any:
         STATE["treasury_pusd"] = round(best_bal, 2)
         STATE["balance_synced"] = True
-    STATE["diagnostic_note"] = f"Active Wallet: {best_wallet[:10]}.. | " + (", ".join(details) if details else "Zero cash found")
+    STATE["diagnostic_note"] = f"Active: {best_wallet[:10]}.. | " + (", ".join(details) if details else f"Checked {len(wallets)} wallets")
 
 def sync_wallet_positions_and_history():
     wallets = get_all_candidate_wallets()
@@ -249,7 +244,7 @@ def sync_wallet_positions_and_history():
 
     for w in wallets:
         try:
-            v_resp = requests.get(f"https://data-api.polymarket.com/value?user={w}", timeout=8)
+            v_resp = requests.get(f"https://data-api.polymarket.com/value?user={w}", timeout=6)
             if v_resp.status_code == 200:
                 v_data = v_resp.json()
                 if isinstance(v_data, list) and v_data:
@@ -262,7 +257,7 @@ def sync_wallet_positions_and_history():
         try:
             resp = requests.get(
                 f"https://data-api.polymarket.com/positions?user={w}&sizeThreshold=0.001",
-                timeout=10
+                timeout=8
             )
             if resp.status_code == 200:
                 for item in resp.json():
@@ -326,7 +321,7 @@ def sync_wallet_positions_and_history():
     for w in wallets:
         for ep in ("closed-positions", "activity"):
             try:
-                c_resp = requests.get(f"https://data-api.polymarket.com/{ep}?user={w}&limit=20", timeout=10)
+                c_resp = requests.get(f"https://data-api.polymarket.com/{ep}?user={w}&limit=20", timeout=8)
                 if c_resp.status_code == 200:
                     existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
                     for item in c_resp.json():
@@ -337,287 +332,4 @@ def sync_wallet_positions_and_history():
                         if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
                             ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
                         else:
-                            ts = str(raw_ts or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))[:16]
-                        if (title, ts) in existing_keys:
-                            continue
-                        avg_p = round(float(item.get("avgPrice") or item.get("price") or 0.15), 2)
-                        exit_p = round(float(item.get("curPrice") or item.get("price") or 0.0), 2)
-                        pnl = round(float(item.get("realizedPnl") or 0.0), 2)
-                        stake = round(float(item.get("totalBought") or item.get("usdcSize") or 0.0), 2)
-                        STATE["closed_trades"].append({
-                            "timestamp": ts,
-                            "market": title,
-                            "entry": avg_p,
-                            "exit": exit_p,
-                            "stake": stake,
-                            "pnl": pnl,
-                            "loss_reason": ""
-                        })
-                        existing_keys.add((title, ts))
-            except Exception:
-                pass
-
-def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
-    price_dec = Decimal(str(round(price_float, 2)))
-    size_dec = Decimal(str(round(size_float, 2)))
-    if hasattr(secure_client, "place_limit_order"):
-        return secure_client.place_limit_order(asset_id=asset_id, side=side_str, price=price_dec, size=size_dec)
-    signed = secure_client.create_limit_order(asset_id=asset_id, side=side_str, price=price_dec, size=size_dec)
-    for fn in ("submit_order", "post_order", "send_order"):
-        if hasattr(secure_client, fn):
-            return getattr(secure_client, fn)(signed)
-    raise RuntimeError("No order submission method found on SecureClient")
-
-def call_gemini_brain(system_prompt, contents, max_tokens=300):
-    if not GEMINI_API_KEY:
-        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
-    last_err = ""
-    payload = {
-        "systemInstruction": {"parts": [{"text": system_prompt}]},
-        "contents": contents,
-        "generationConfig": {"temperature": 0.5, "maxOutputTokens": max_tokens}
-    }
-    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
-        try:
-            resp = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
-                headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
-                json=payload,
-                timeout=8
-            )
-            if resp.status_code == 200:
-                return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:120]}"
-        except Exception as e:
-            last_err = f"{model_name} -> {str(e)[:80]}"
-    return f"Gemini API Error: {last_err}"
-
-def ask_chief_ceo_brain(user_msg):
-    cmd = user_msg.lower()
-    nums = re.findall(r"\d+(?:\.\d+)?", cmd)
-    action_notes = []
-
-    if "target" in cmd and nums:
-        new_t = float(nums[0])
-        STATE["target_floor"] = new_t
-        action_notes.append(f"Target Floor updated to ${new_t:.2f}")
-    if "aggressive" in cmd or "sprint" in cmd:
-        STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
-        action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
-    elif "conservative" in cmd or "safe mode" in cmd:
-        STATE["ceo_mode"] = "SPRINT_COMPOUND"
-        action_notes.append("CEO Mode set to SPRINT_COMPOUND")
-    if "pause" in cmd or "trading band" in cmd:
-        STATE["status"] = "PAUSED"
-        action_notes.append("System status set to PAUSED")
-    elif "resume" in cmd or "trading chalu" in cmd:
-        STATE["status"] = "ACTIVE"
-        action_notes.append("System status set to ACTIVE")
-
-    live_context = {
-        "system_status": STATE["status"],
-        "ceo_mode": STATE["ceo_mode"],
-        "active_funded_wallet": STATE["active_funded_wallet"],
-        "free_cash_balance_usd": STATE["treasury_pusd"],
-        "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
-        "target_floor_usd": STATE["target_floor"],
-        "active_positions": STATE["active_positions"],
-        "closed_trades": STATE["closed_trades"][:5],
-        "recent_system_logs": STATE["logs"][:6],
-        "actions_executed_just_now": action_notes
-    }
-
-    system_prompt = (
-        "You are CHIEF, the autonomous AI CEO of Stark AI Weather Hedge Fund on Polymarket. "
-        "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`."
-    )
-
-    history = []
-    for m in STATE["ceo_chat"][-4:]:
-        role = "user" if m["role"] == "owner" else "model"
-        history.append({"role": role, "parts": [{"text": m["text"]}]})
-    history.append({
-        "role": "user",
-        "parts": [{"text": f"LIVE_TELEMETRY:\n{json.dumps(live_context)}\n\nBOSS_MESSAGE: {user_msg}"}]
-    })
-    return call_gemini_brain(system_prompt, history, max_tokens=300)
-
-def agent_scan_weather_markets():
-    add_log("SCAN", "Crawling Polymarket Gamma API for strict weather & temperature brackets...")
-    markets = []
-    seen_ids = set()
-    urls = [
-        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=weather&limit=60",
-        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=temperature&limit=60",
-        "https://gamma-api.polymarket.com/events?active=true&closed=false&tag_slug=weather&limit=40"
-    ]
-    for url in urls:
-        try:
-            resp = requests.get(url, timeout=10)
-            if resp.status_code != 200:
-                continue
-            data = resp.json()
-            items = []
-            for entry in data:
-                if "markets" in entry and isinstance(entry["markets"], list):
-                    items.extend(entry["markets"])
-                else:
-                    items.append(entry)
-            for m in items:
-                mid = m.get("id") or m.get("conditionId")
-                q = m.get("question", "")
-                if mid in seen_ids:
-                    continue
-                if any(kw in q.lower() for kw in WEATHER_KEYWORDS):
-                    seen_ids.add(mid)
-                    markets.append(m)
-        except Exception:
-            continue
-    return markets
-
-def agent_update_models_and_metar():
-    add_log("METAR", "Fetching live AviationWeather METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
-    icaos = ",".join(s["icao"] for s in AIRPORT_STATIONS)
-    try:
-        m_resp = requests.get(f"https://aviationweather.gov/api/data/metar?ids={icaos}&format=json", timeout=8)
-        if m_resp.status_code == 200:
-            for obs in m_resp.json():
-                icao = obs.get("icaoId", "")
-                temp = obs.get("temp")
-                if icao and temp is not None:
-                    STATE["metar_snapshot"][icao] = f"{temp}°C"
-    except Exception:
-        pass
-
-    for st in AIRPORT_STATIONS:
-        try:
-            url = (
-                f"https://api.open-meteo.com/v1/forecast?latitude={st['lat']}&longitude={st['lon']}"
-                f"&daily=temperature_2m_max&models=ecmwf_ifs025,gfs_seamless,icon_seamless"
-                f"&timezone=auto&forecast_days=3"
-            )
-            r = requests.get(url, timeout=8).json().get("daily", {})
-            t_ecmwf = r.get("temperature_2m_max_ecmwf_ifs025", [None, None])[1]
-            t_gfs = r.get("temperature_2m_max_gfs_seamless", [None, None])[1]
-            t_icon = r.get("temperature_2m_max_icon_seamless", [None, None])[1]
-            vals = [v for v in (t_ecmwf, t_gfs, t_icon) if v is not None]
-            if vals:
-                spread = round(max(vals) - min(vals), 1)
-                agreement = max(0.65, round(1.0 - (spread * 0.06), 2))
-                STATE["model_consensus"][st["city"].lower()] = {
-                    "mean_max_c": round(sum(vals) / len(vals), 1),
-                    "spread": spread,
-                    "confidence": agreement
-                }
-        except Exception:
-            continue
-
-def evaluate_weather_edge(question, yes_price):
-    q_low = question.lower()
-    base_conf = 0.72
-    matched_city = "Global"
-    for city_key, info in STATE["model_consensus"].items():
-        if city_key in q_low:
-            base_conf = info["confidence"]
-            matched_city = city_key.title()
-            break
-    ev = round((base_conf / max(yes_price, 0.01)) - 1.0, 2)
-    return matched_city, base_conf, ev
-
-def agent_risk_and_size(yes_price, ai_conf, ev):
-    min_conf_req = STATE["min_confidence"]
-    min_ev_req = STATE["min_ev"]
-    if ai_conf < min_conf_req:
-        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(min_conf_req*100)}%"
-    if ev < min_ev_req:
-        return False, 0.0, f"EV +{ev}x < +{min_ev_req}x"
-
-    bal = STATE["treasury_pusd"]
-    tgt = STATE["target_floor"]
-    if bal >= tgt:
-        STATE["vault_locked"] = True
-
-    min_order_cost = round(5.0 * yes_price, 2)
-    if STATE["vault_locked"]:
-        surplus = round(max(0.0, bal - tgt), 2)
-        if surplus < 0.50:
-            return False, 0.0, "Vault-Lock active: surplus < $0.50"
-        stake = min(15.0, round(surplus * 0.35, 2))
-    else:
-        pct = 0.45 if bal <= 2.5 else (0.25 if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15)
-        stake = max(min_order_cost, round(bal * pct, 2))
-        stake = min(stake, round(bal * 0.95, 2), 6.0)
-
-    if bal < min_order_cost or stake < min_order_cost:
-        return False, 0.0, f"Bal ${bal:.2f} < 5-share min${min_order_cost:.2f}"
-    return True, stake, "Approved"
-
-def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v10.0 Micro-Sprint & Funded Wallet Desk booted.")
-    sync_live_wallet_balance()
-    sync_wallet_positions_and_history()
-    add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
-    bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
-    last_weather_sync = 0
-
-    while True:
-        if STATE["status"] == "ACTIVE":
-            try:
-                sync_live_wallet_balance()
-                sync_wallet_positions_and_history()
-
-                if time.time() - last_weather_sync > 600:
-                    agent_update_models_and_metar()
-                    last_weather_sync = time.time()
-
-                weather_markets = agent_scan_weather_markets()
-                candidates = 0
-                if secure_client and LIVE_TRADING and len(STATE["active_positions"]) < 5 and STATE["treasury_pusd"] >= 0.50:
-                    for m in weather_markets:
-                        question = m.get("question", "")
-                        raw_tokens = m.get("clobTokenIds", "[]")
-                        raw_prices = m.get("outcomePrices", "[]")
-                        tokens = json.loads(raw_tokens) if isinstance(raw_tokens, str) else raw_tokens
-                        prices = json.loads(raw_prices) if isinstance(raw_prices, str) else raw_prices
-                        if not tokens or not prices:
-                            continue
-                        token_yes = tokens[0]
-                        if token_yes in bought_tokens:
-                            continue
-                        yes_price = round(float(prices[0]), 2)
-                        if 0.08 <= yes_price <= STATE["max_entry_price"]:
-                            candidates += 1
-                            city_tag, ai_conf, ev = evaluate_weather_edge(question, yes_price)
-                            approved, stake, reason = agent_risk_and_size(yes_price, ai_conf, ev)
-                            if not approved:
-                                continue
-                            shares = max(5.0, round(stake / yes_price, 2))
-                            add_log("FILLS", f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x | {question[:34]}")
-                            res = send_polymarket_limit_order(token_yes, "BUY", yes_price, shares)
-                            bought_tokens.add(token_yes)
-                            add_log("FILLS", f"ORDER PLACED: {str(res)[:65]}")
-                            break
-
-                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} \vert{} Trades:${STATE['portfolio_value_usd']:.2f}")
-            except Exception as e:
-                add_log("RISK", f"Cycle error: {str(e)[:140]}")
-
-        time.sleep(30)
-
-DASHBOARD_HTML = """
-<!DOCTYPE html>
-<html>
-<head>
-  <title>STARK AI v10.0 — Self-Evolving 6-Agent Weather Desk</title>
-  <style>
-    body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
-    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; }
-    .kpis { display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-top:14px; }
-    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
-    .kpi small { color:#94a3b8; font-size:11px; display:block; }
-    .kpi strong { font-size:17px; color:#f8fafc; }
-    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; word-break:break-all; }
-    .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
-    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
-    h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
+                            ts = str(raw_ts or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))
