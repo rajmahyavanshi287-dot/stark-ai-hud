@@ -21,11 +21,12 @@ app = Flask(__name__)
 
 # --- ENVIRONMENT VARIABLES ---
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
-POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
+POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 
 KNOWN_WALLETS = [
+    "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639",
     "0x21a658a1fd39a2c19353d642Db9bc39815505494",
     "0x32b97599ED0acdDa56986Ec883198CE4680e7905",
 ]
@@ -70,8 +71,9 @@ STATE = {
     "min_ev": 0.35,
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
+    "active_funded_wallet": "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639",
     "linked_wallets": [],
-    "diagnostic_note": "Scanning all wallets...",
+    "diagnostic_note": "Syncing funded wallet...",
     "owner_ideas": [],
     "lessons_learned": [],
     "metar_snapshot": {},
@@ -82,7 +84,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v9.8 Multi-Wallet + Signer Auto-Discovery live hai. Ab saare candidate addresses par ek saath balance aur trades scan ho rahe hain."
+            "text": "Boss, Stark AI v9.9 live hai! Funded wallet 0x45282c... ($1.00 USDC) bind ho gaya hai aur micro-sprint sizing ($0.50+ orders) active hai."
         }
     ]
 }
@@ -100,13 +102,12 @@ secure_client = None
 
 def get_all_candidate_wallets():
     wallets = set()
-    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
-        wallets.add(POLY_FUNDER)
     for kw in KNOWN_WALLETS:
         if kw.startswith("0x") and len(kw) == 42:
             wallets.add(kw)
+    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
+        wallets.add(POLY_FUNDER)
 
-    # Derive Signer EOA directly from POLY_PRIVATE_KEY
     if POLY_PRIVATE_KEY and Account:
         try:
             pk = POLY_PRIVATE_KEY if POLY_PRIVATE_KEY.startswith("0x") else "0x" + POLY_PRIVATE_KEY
@@ -116,13 +117,6 @@ def get_all_candidate_wallets():
         except Exception:
             pass
 
-    if secure_client:
-        for attr in ("wallet", "address", "funder", "proxy_wallet", "signer_address"):
-            val = getattr(secure_client, attr, None)
-            if isinstance(val, str) and val.startswith("0x") and len(val) == 42:
-                wallets.add(val)
-
-    # Query Polymarket Gamma profile for each address to discover linked proxy wallets
     for w in list(wallets):
         try:
             r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=6)
@@ -138,66 +132,39 @@ def get_all_candidate_wallets():
     STATE["linked_wallets"] = sorted(list(wallets))
     return STATE["linked_wallets"]
 
-if POLY_PRIVATE_KEY:
+def init_secure_client_for_wallet(wallet_addr):
+    global secure_client
+    if not POLY_PRIVATE_KEY:
+        return
     try:
-        target_w = POLY_FUNDER if POLY_FUNDER.startswith("0x") else KNOWN_WALLETS[0]
         secure_client = SecureClient.create(
             private_key=POLY_PRIVATE_KEY,
-            wallet=target_w
+            wallet=wallet_addr
         )
-        found = get_all_candidate_wallets()
-        add_log("CHIEF", f"SecureClient OK | Scanning {len(found)} wallets: {', '.join(w[:10]+'...' for w in found)}")
+        STATE["active_funded_wallet"] = wallet_addr
+        add_log("CHIEF", f"SecureClient bound to funded wallet {wallet_addr[:10]}...")
     except Exception as e:
         add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
+
+if POLY_PRIVATE_KEY:
+    init_secure_client_for_wallet("0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639")
 else:
     add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
-
-def query_clob_collateral_usd():
-    if not secure_client:
-        return 0.0, ""
-    targets = [secure_client]
-    for sub_attr in ("_client", "clob_client", "client"):
-        sub = getattr(secure_client, sub_attr, None)
-        if sub is not None:
-            targets.append(sub)
-
-    for obj in targets:
-        for fn_name in ("get_balance_allowance", "get_balance", "get_collateral_balance"):
-            fn = getattr(obj, fn_name, None)
-            if not callable(fn):
-                continue
-            for call_variant in (
-                lambda: fn(asset_type="COLLATERAL"),
-                lambda: fn({"asset_type": "COLLATERAL"}),
-                lambda: fn(),
-            ):
-                try:
-                    res = call_variant()
-                    if isinstance(res, dict) and "balance" in res:
-                        raw_b = float(res["balance"])
-                        usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                        return usd, f"CLOB=${usd:.2f}"
-                    if isinstance(res, (int, float, Decimal)):
-                        val = float(res)
-                        usd = val / 1_000_000.0 if val > 10000 else val
-                        return usd, f"CLOB=${usd:.2f}"
-                except Exception:
-                    continue
-    return 0.0, ""
 
 def sync_live_wallet_balance():
     wallets = get_all_candidate_wallets()
     if not wallets:
-        STATE["diagnostic_note"] = "No 0x wallet address found"
         return
 
-    total_onchain_usd = 0.0
+    best_wallet = STATE["active_funded_wallet"]
+    best_bal = 0.0
     fetched_any = False
     details = []
 
     for w in wallets:
         clean_addr = w[2:].lower().zfill(64)
         call_data = "0x70a08231" + clean_addr
+        w_total = 0.0
         for sym, token_addr in COLLATERAL_CONTRACTS:
             for rpc in POLYGON_RPCS:
                 try:
@@ -215,24 +182,24 @@ def sync_live_wallet_balance():
                         hex_val = r.json()["result"]
                         if hex_val and hex_val != "0x":
                             bal = int(hex_val, 16) / 1_000_000.0
-                            total_onchain_usd += bal
+                            w_total += bal
                             fetched_any = True
                             if bal > 0:
                                 details.append(f"{w[:8]}.. {sym}=${bal:.2f}")
                             break
                 except Exception:
                     continue
+        if w_total > best_bal:
+            best_bal = w_total
+            best_wallet = w
 
-    clob_usd, clob_note = query_clob_collateral_usd()
-    if clob_note:
-        fetched_any = True
-        details.append(clob_note)
+    if best_bal > 0 and best_wallet != STATE["active_funded_wallet"]:
+        init_secure_client_for_wallet(best_wallet)
 
-    best_free = max(total_onchain_usd, clob_usd)
     if fetched_any:
-        STATE["treasury_pusd"] = round(best_free, 2)
+        STATE["treasury_pusd"] = round(best_bal, 2)
         STATE["balance_synced"] = True
-    STATE["diagnostic_note"] = f"Checked {len(wallets)} wallets | " + (", ".join(details) if details else "Zero ERC20/CLOB cash on checked addresses")
+    STATE["diagnostic_note"] = f"Active Wallet: {best_wallet[:10]}.. | " + (", ".join(details) if details else "Zero cash found")
 
 def sync_wallet_positions_and_history():
     wallets = get_all_candidate_wallets()
@@ -285,8 +252,8 @@ def sync_wallet_positions_and_history():
                         "unrealized_pnl": pnl
                     })
                     seen_tokens.add(asset_id)
-        except Exception as e:
-            add_log("RISK", f"Positions API err ({w[:8]}): {str(e)[:60]}")
+        except Exception:
+            pass
 
     if secure_client and hasattr(secure_client, "get_orders"):
         try:
@@ -313,41 +280,46 @@ def sync_wallet_positions_and_history():
                         "unrealized_pnl": 0.0
                     })
                     seen_tokens.add(oid)
-        except Exception as e:
-            add_log("RISK", f"CLOB get_orders err: {str(e)[:60]}")
+        except Exception:
+            pass
 
     STATE["active_positions"] = combined_active
     STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
 
+    # Closed / Activity History
     for w in wallets:
-        try:
-            c_resp = requests.get(
-                f"https://data-api.polymarket.com/closed-positions?user={w}&limit=25",
-                timeout=10
-            )
-            if c_resp.status_code == 200:
-                existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
-                for item in c_resp.json():
-                    title = item.get("title", "Settled Market")[:46]
-                    ts = str(item.get("timestamp", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M")))[:16]
-                    if (title, ts) in existing_keys:
-                        continue
-                    avg_p = round(float(item.get("avgPrice", 0.15)), 2)
-                    exit_p = round(float(item.get("curPrice", 0.0)), 2)
-                    pnl = round(float(item.get("realizedPnl", 0.0)), 2)
-                    stake = round(float(item.get("totalBought", 0.0)), 2)
-                    STATE["closed_trades"].append({
-                        "timestamp": ts,
-                        "market": title,
-                        "entry": avg_p,
-                        "exit": exit_p,
-                        "stake": stake,
-                        "pnl": pnl,
-                        "loss_reason": ""
-                    })
-                    existing_keys.add((title, ts))
-        except Exception:
-            pass
+        for ep in ("closed-positions", "activity"):
+            try:
+                c_resp = requests.get(f"https://data-api.polymarket.com/{ep}?user={w}&limit=20", timeout=10)
+                if c_resp.status_code == 200:
+                    existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
+                    for item in c_resp.json():
+                        if ep == "activity" and item.get("type") not in ("TRADE", "REDEEM"):
+                            continue
+                        title = item.get("title", "Market Trade")[:46]
+                        raw_ts = item.get("timestamp", "")
+                        if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
+                            ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                        else:
+                            ts = str(raw_ts or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))[:16]
+                        if (title, ts) in existing_keys:
+                            continue
+                        avg_p = round(float(item.get("avgPrice") or item.get("price") or 0.15), 2)
+                        exit_p = round(float(item.get("curPrice") or item.get("price") or 0.0), 2)
+                        pnl = round(float(item.get("realizedPnl") or 0.0), 2)
+                        stake = round(float(item.get("totalBought") or item.get("usdcSize") or 0.0), 2)
+                        STATE["closed_trades"].append({
+                            "timestamp": ts,
+                            "market": title,
+                            "entry": avg_p,
+                            "exit": exit_p,
+                            "stake": stake,
+                            "pnl": pnl,
+                            "loss_reason": ""
+                        })
+                        existing_keys.add((title, ts))
+            except Exception:
+                pass
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     price_dec = Decimal(str(round(price_float, 2)))
@@ -409,8 +381,7 @@ def ask_chief_ceo_brain(user_msg):
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
-        "linked_wallets": STATE["linked_wallets"],
-        "wallet_diagnostic": STATE["diagnostic_note"],
+        "active_funded_wallet": STATE["active_funded_wallet"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "target_floor_usd": STATE["target_floor"],
@@ -521,28 +492,30 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     if ai_conf < STATE["min_confidence"]:
         return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
     if ev < STATE["min_ev"]:
-        return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
+        return False, 0.0, f"EV +{ev}x < +{STATE["min_ev']}x"
 
     bal = STATE["treasury_pusd"]
     tgt = STATE["target_floor"]
     if bal >= tgt:
         STATE["vault_locked"] = True
 
+    min_order_cost = round(5.0 * yes_price, 2)
     if STATE["vault_locked"]:
         surplus = round(max(0.0, bal - tgt), 2)
-        if surplus < 2.0:
-            return False, 0.0, "Vault-Lock active: surplus < $2.00"
+        if surplus < 0.50:
+            return False, 0.0, "Vault-Lock active: surplus < $0.50"
         stake = min(15.0, round(surplus * 0.35, 2))
     else:
-        pct = 0.25 if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15
-        stake = min(6.0, max(1.5, round(bal * pct, 2)))
+        pct = 0.45 if bal <= 2.5 else (0.25 if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15)
+        stake = max(min_order_cost, round(bal * pct, 2))
+        stake = min(stake, round(bal * 0.95, 2), 6.0)
 
-    if bal < stake:
-        return False, 0.0, f"Free bal ${bal:.2f} < stake ${stake:.2f}"
+    if bal < min_order_cost or stake < min_order_cost:
+        return False, 0.0, f"Bal ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
     return True, stake, "Approved"
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.8 Multi-Wallet & Live Desk booted.")
+    add_log("CHIEF", "Stark AI v9.9 Micro-Sprint & Funded Wallet Desk booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
@@ -561,7 +534,7 @@ def stark_ai_worker():
 
                 weather_markets = agent_scan_weather_markets()
                 candidates = 0
-                if secure_client and LIVE_TRADING and len(STATE["active_positions"]) < 5 and STATE["treasury_pusd"] >= 1.5:
+                if secure_client and LIVE_TRADING and len(STATE["active_positions"]) < 5 and STATE["treasury_pusd"] >= 0.50:
                     for m in weather_markets:
                         question = m.get("question", "")
                         raw_tokens = m.get("clobTokenIds", "[]")
@@ -581,13 +554,13 @@ def stark_ai_worker():
                             if not approved:
                                 continue
                             shares = max(5.0, round(stake / yes_price, 2))
-                            add_log("FILLS", f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x")
+                            add_log("FILLS", f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x | {question[:34]}")
                             res = send_polymarket_limit_order(token_yes, "BUY", yes_price, shares)
                             bought_tokens.add(token_yes)
-                            add_log("FILLS", f"ORDER PLACED: {str(res)[:60]}")
+                            add_log("FILLS", f"ORDER PLACED: {str(res)[:65]}")
                             break
 
-                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather | Cash: ${STATE['treasury_pusd']:.2f} | Trades Val: ${STATE['portfolio_value_usd']:.2f} | {STATE['diagnostic_note']}")
+                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} | Trades: ${STATE['portfolio_value_usd']:.2f}")
             except Exception as e:
                 add_log("RISK", f"Cycle error: {str(e)[:140]}")
 
@@ -597,7 +570,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.8 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.9 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -627,7 +600,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.9</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
@@ -700,7 +673,7 @@ async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
   document.getElementById('status').innerText = d.status;
-  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note + ' | Linked Wallets: ' + (d.linked_wallets.join(', ') || 'None');
+  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
   document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
   document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
@@ -717,7 +690,7 @@ async function refresh() {
       <td>$${p.current_price.toFixed(2)}</td>
       <td>$${p.target.toFixed(2)}</td>
       <td class="${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="6">No active positions found on linked wallets.</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="6">Scanning weather markets for qualifying entry...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
