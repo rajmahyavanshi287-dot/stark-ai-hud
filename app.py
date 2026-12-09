@@ -68,7 +68,7 @@ STATE = {
     "auto_tp_price": 0.72,
     "proxy_wallet": PROXY_WALLET,
     "clob_mode": "init",
-    "diagnostic_note": "Connecting to Stark7200 via Direct CLOB + Browser Headers...",
+    "diagnostic_note": "Connecting to Stark7200 via Data API v2 + CLOB...",
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -77,7 +77,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v10.7 live hai! Direct CLOB client (sig_type=1) aur Browser Headers ke saath Stark7200 sync ho raha hai."
+            "text": "Boss, Stark AI v10.8 live hai! Polymarket Data API v2 aur CLOB client ke saath Stark7200 sync ho raha hai."
         }
     ],
 }
@@ -101,7 +101,6 @@ def init_direct_clob():
         add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
         return
 
-    # 1. Try official py_clob_client directly with signature_type=1 (Magic/Email proxy) & 2
     try:
         from py_clob_client.client import ClobClient
         for st in (1, 2):
@@ -118,7 +117,6 @@ def init_direct_clob():
                 clob_direct = client
                 STATE["clob_mode"] = f"py-clob-sig{st}"
                 add_log("CHIEF", f"Direct ClobClient OK (sig_type={st}) | Funder: {PROXY_WALLET[:10]}..")
-                # Test balance immediately
                 b = query_clob_balance_direct()
                 if b > 0:
                     return
@@ -127,7 +125,6 @@ def init_direct_clob():
     except Exception as e:
         add_log("RISK", f"py_clob_client import err: {str(e)[:80]}")
 
-    # 2. Fallback to polymarket SecureClient
     try:
         from polymarket import SecureClient
         secure_fallback = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=PROXY_WALLET)
@@ -138,7 +135,6 @@ def init_direct_clob():
 
 
 def query_clob_balance_direct():
-    # Try direct py_clob_client first
     if clob_direct is not None:
         try:
             from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
@@ -151,7 +147,6 @@ def query_clob_balance_direct():
         except Exception as e:
             add_log("RISK", f"CLOB balance read err: {str(e)[:80]}")
 
-    # Try fallback client
     if secure_fallback is not None:
         for attr in ("_client", "clob_client", "client"):
             sub = getattr(secure_fallback, attr, None)
@@ -167,6 +162,17 @@ def query_clob_balance_direct():
                 except Exception:
                     pass
     return 0.0
+
+
+def extract_v2_list(payload):
+    if isinstance(payload, list):
+        return payload
+    if isinstance(payload, dict):
+        if isinstance(payload.get("data"), list):
+            return payload["data"]
+        if isinstance(payload.get("positions"), list):
+            return payload["positions"]
+    return []
 
 
 def sync_stark7200_portfolio():
@@ -200,51 +206,57 @@ def sync_stark7200_portfolio():
 
     cash_usd = max(clob_usd, onchain_usd)
 
-    # 3. Polymarket Data API with Browser Headers (try both checksum & lowercase)
-    api_status = "ok"
+    # 3. Polymarket Data API v2 Total Portfolio Value
+    api_status = ""
     total_port_val = 0.0
-    for addr_fmt in (PROXY_WALLET, PROXY_WALLET.lower()):
+    for val_url in (
+        f"https://data-api.polymarket.com/v2/portfolio-value?user={PROXY_WALLET}",
+        f"https://data-api.polymarket.com/v2/value?user={PROXY_WALLET}",
+    ):
         try:
-            v_resp = requests.get(
-                f"https://data-api.polymarket.com/value?user={addr_fmt}",
-                headers=BROWSER_HEADERS,
-                timeout=8,
-            )
-            api_status = f"val:{v_resp.status_code}"
-            if v_resp.status_code == 200 and isinstance(v_resp.json(), list) and v_resp.json():
-                val = float(v_resp.json()[0].get("value", 0))
-                if val > total_port_val:
-                    total_port_val = val
+            v_resp = requests.get(val_url, headers=BROWSER_HEADERS, timeout=8)
+            api_status = f"v2val:{v_resp.status_code}"
+            if v_resp.status_code == 200:
+                v_json = v_resp.json()
+                if isinstance(v_json, dict):
+                    d_obj = v_json.get("data", v_json)
+                    if isinstance(d_obj, list) and d_obj:
+                        total_port_val = float(d_obj[0].get("value", 0) or d_obj[0].get("total_value", 0))
+                    elif isinstance(d_obj, dict):
+                        total_port_val = float(d_obj.get("value", 0) or d_obj.get("total_value", 0))
+                elif isinstance(v_json, list) and v_json:
+                    total_port_val = float(v_json[0].get("value", 0))
+                if total_port_val > 0:
                     break
-        except Exception as e:
-            api_status = f"val_err:{str(e)[:25]}"
+        except Exception:
+            continue
 
-    # 4. Active Open Positions with Browser Headers
+    # 4. Polymarket Data API v2 Open Positions
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
-    for addr_fmt in (PROXY_WALLET, PROXY_WALLET.lower()):
+    for pos_url in (
+        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=OPEN",
+        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET.lower()}&status=OPEN",
+        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}",
+    ):
         try:
-            resp = requests.get(
-                f"https://data-api.polymarket.com/positions?user={addr_fmt}&sizeThreshold=0.001",
-                headers=BROWSER_HEADERS,
-                timeout=8,
-            )
-            api_status += f" pos:{resp.status_code}"
+            resp = requests.get(pos_url, headers=BROWSER_HEADERS, timeout=8)
+            api_status += f" v2pos:{resp.status_code}"
             if resp.status_code == 200:
-                items = resp.json()
-                if isinstance(items, list) and items:
+                items = extract_v2_list(resp.json())
+                if items:
                     for item in items:
-                        asset_id = str(item.get("asset", ""))
-                        size = float(item.get("size", 0))
+                        asset_id = str(item.get("asset") or item.get("asset_id") or item.get("token_id") or "")
+                        size = float(item.get("size") or item.get("shares") or 0)
                         if not asset_id or size <= 0 or asset_id in seen_tokens:
                             continue
-                        avg_price = float(item.get("avgPrice", 0.15))
-                        cur_price = float(item.get("curPrice", avg_price))
-                        title = item.get("title", "Active Position")[:46]
+                        avg_price = float(item.get("avgPrice") or item.get("avg_price") or 0.15)
+                        cur_price = float(item.get("curPrice") or item.get("cur_price") or avg_price)
+                        title = str(item.get("title") or item.get("question") or "Active Position")[:46]
                         stake = round(size * avg_price, 2)
-                        cur_val = round(size * cur_price, 2)
-                        pnl = round((cur_price - avg_price) * size, 2)
+                        cur_val = round(float(item.get("currentValue") or item.get("current_value") or (size * cur_price)), 2)
+                        pnl = round(float(item.get("cashPnl") or item.get("cash_pnl") or ((cur_price - avg_price) * size)), 2)
                         positions_val += cur_val
                         combined_active.append(
                             {
@@ -262,7 +274,7 @@ def sync_stark7200_portfolio():
                         seen_tokens.add(asset_id)
                     break
         except Exception as e:
-            api_status += f" pos_err:{str(e)[:25]}"
+            api_status += f" err:{str(e)[:20]}"
 
     # 5. Open Limit Orders from CLOB
     if clob_direct is not None:
@@ -303,35 +315,32 @@ def sync_stark7200_portfolio():
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
     STATE["diagnostic_note"] = (
-        f"Stark7200 ({STATE['clob_mode']} | {api_status}) | "
+        f"Stark7200 ({STATE['clob_mode']} | {api_status.strip()}) | "
         f"CLOB=${clob_usd:.2f} | OnChain=${onchain_usd:.2f} | Pos=${positions_val:.2f} | ValAPI=${total_port_val:.2f}"
     )
 
-    # 6. Trade / Closed History
-    for ep in ("closed-positions", "activity"):
+    # 6. Data API v2 Closed Positions & Trades History
+    for hist_url in (
+        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=CLOSED",
+        f"https://data-api.polymarket.com/v2/trades?user={PROXY_WALLET}&limit=20",
+    ):
         try:
-            c_resp = requests.get(
-                f"https://data-api.polymarket.com/{ep}?user={PROXY_WALLET}&limit=20",
-                headers=BROWSER_HEADERS,
-                timeout=8,
-            )
+            c_resp = requests.get(hist_url, headers=BROWSER_HEADERS, timeout=8)
             if c_resp.status_code == 200:
                 existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
-                for item in c_resp.json():
-                    if ep == "activity" and item.get("type") not in ("TRADE", "REDEEM"):
-                        continue
-                    title = item.get("title", "Market Trade")[:46]
-                    raw_ts = item.get("timestamp", "")
+                for item in extract_v2_list(c_resp.json()):
+                    title = str(item.get("title") or item.get("question") or "Market Trade")[:46]
+                    raw_ts = item.get("timestamp") or item.get("created_at") or ""
                     if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
                         ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
                     else:
                         ts = str(raw_ts or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))[:16]
                     if (title, ts) in existing_keys:
                         continue
-                    avg_p = round(float(item.get("avgPrice") or item.get("price") or 0.15), 2)
-                    exit_p = round(float(item.get("curPrice") or item.get("price") or 0.0), 2)
-                    pnl = round(float(item.get("realizedPnl") or 0.0), 2)
-                    stake = round(float(item.get("totalBought") or item.get("usdcSize") or 0.0), 2)
+                    avg_p = round(float(item.get("avgPrice") or item.get("avg_price") or item.get("price") or 0.15), 2)
+                    exit_p = round(float(item.get("curPrice") or item.get("cur_price") or item.get("price") or 0.0), 2)
+                    pnl = round(float(item.get("realizedPnl") or item.get("realized_pnl") or 0.0), 2)
+                    stake = round(float(item.get("totalBought") or item.get("total_bought") or item.get("usdcSize") or 0.0), 2)
                     STATE["closed_trades"].append(
                         {
                             "timestamp": ts,
@@ -569,7 +578,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v10.7 (Direct py-clob-client + Browser Headers) started.")
+    add_log("CHIEF", "Stark AI v10.8 (Data API v2 + Direct CLOB) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     add_log("CHIEF", f"Portfolio Sync: {STATE['diagnostic_note']}")
@@ -635,7 +644,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v10.7 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v10.8 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -665,7 +674,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
