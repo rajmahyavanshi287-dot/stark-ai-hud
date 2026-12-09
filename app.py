@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import inspect
 import threading
 from datetime import datetime, timezone
 from io import BytesIO
@@ -12,13 +13,15 @@ from flask import Flask, jsonify, request, send_file, render_template_string
 
 app = Flask(__name__)
 
-# --- LOCKED PROXY WALLET & ENVIRONMENT VARIABLES ---
-PROXY_WALLET = "0x21a658a1fd39a2c19353d642db9bc39815505494"
+# --- ENVIRONMENT VARIABLES & DEPOSIT WALLET CONFIG ---
+DEFAULT_DEPOSIT_WALLET = "0x28BF94DD1875e512C3CFcafEC04D65AB867398FD"
+POLY_FUNDER_ADDRESS = os.getenv("POLY_FUNDER_ADDRESS", DEFAULT_DEPOSIT_WALLET).strip()
+PROXY_WALLET = POLY_FUNDER_ADDRESS
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
-VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.86"))
-POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "proxy").strip().lower()
+LIVE_TRADING_ENV = os.getenv("LIVE_TRADING", "false").lower() == "true"
+VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.60"))
+POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
@@ -28,16 +31,47 @@ BROWSER_HEADERS = {
 }
 
 POLYGON_RPCS = [
-    "https://polygon-rpc.com",
-    "https://rpc.ankr.com/polygon",
     "https://polygon-bor-rpc.publicnode.com",
     "https://1rpc.io/matic",
     "https://polygon.llamarpc.com",
+    "https://polygon-rpc.com",
 ]
 
+# Polygon Collateral Contracts: pUSD (CLOB V2), USDC.e, Native USDC
+PUSD_TOKEN = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
+USDC_E_TOKEN = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
+USDC_NATIVE_TOKEN = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
+
 COLLATERAL_CONTRACTS = [
-    ("USDC.e", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"),
-    ("USDC", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
+    ("pUSD", PUSD_TOKEN),
+    ("USDC.e", USDC_E_TOKEN),
+    ("USDC", USDC_NATIVE_TOKEN),
+]
+
+EXCHANGE_SPENDERS = [
+    "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",  # CTF Exchange
+    "0xC5d563A36AE78145C45a50134d48A1215220f80a",  # NegRisk CTF Exchange
+    "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",  # NegRisk Adapter
+]
+
+ERC20_ABI = [
+    {
+        "constant": True,
+        "inputs": [{"name": "_owner", "type": "address"}],
+        "name": "balanceOf",
+        "outputs": [{"name": "balance", "type": "uint256"}],
+        "type": "function",
+    },
+    {
+        "constant": True,
+        "inputs": [
+            {"name": "_owner", "type": "address"},
+            {"name": "_spender", "type": "address"},
+        ],
+        "name": "allowance",
+        "outputs": [{"name": "remaining", "type": "uint256"}],
+        "type": "function",
+    },
 ]
 
 WEATHER_KEYWORDS = (
@@ -59,6 +93,7 @@ STATE = {
     "status": "ACTIVE",
     "active_agent": "CHIEF",
     "ceo_mode": "SPRINT_COMPOUND",
+    "live_trading_active": False,
     "treasury_pusd": 0.00,
     "portfolio_value_usd": 0.00,
     "total_equity_usd": 0.00,
@@ -69,14 +104,15 @@ STATE = {
     "vault_locked_pusd": 0.00,
     "target_floor": 200.00,
     "vault_locked": False,
-    "min_confidence": 0.68,
-    "min_ev": 0.35,
-    "max_entry_price": 0.42,
-    "auto_tp_price": 0.72,
+    "min_confidence": 0.70,
+    "min_ev": 1.20,          # Asymmetric 2.2x to 4x+ edge setups
+    "max_entry_price": 0.34, # Low-cost brackets for 3x-4x upside + liquidity rewards
+    "auto_tp_price": 0.72,   # Pre-set Take Profit limit sell
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
-    "diagnostic_note": "Connecting Stark...",
+    "health_check": {"ok": False, "errors": ["Initializing..."]},
+    "diagnostic_note": "Connecting Stark v12.0...",
     "live_activity_feed": [],
     "metar_snapshot": {},
     "model_consensus": {},
@@ -86,13 +122,13 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v11.8 live hai! Proxy (st=1) flow aur multi-sig order retry active ho gaya hai."
+            "text": "Boss, Stark v12.0 live hai! Deposit-Wallet (POLY_1271 st=3) flow, Startup Health Check, Post-Only Limit Orders (0% Fee + Rewards), aur 3x-4x Edge Engine active ho gaya hai."
         }
     ],
 }
 
 clob_direct = None
-active_sig_type = 1
+active_sig_type = 3
 clob_sdk_ver = "none"
 
 
@@ -126,6 +162,34 @@ def get_signer_address():
         return ""
 
 
+def discover_deposit_wallet():
+    global PROXY_WALLET
+    if POLY_FUNDER_ADDRESS and POLY_FUNDER_ADDRESS.startswith("0x") and len(POLY_FUNDER_ADDRESS) == 42:
+        PROXY_WALLET = POLY_FUNDER_ADDRESS
+        STATE["proxy_wallet"] = PROXY_WALLET
+        return PROXY_WALLET
+
+    signer = get_signer_address()
+    if signer:
+        try:
+            r = requests.get(
+                f"https://gamma-api.polymarket.com/public-profile?address={signer}",
+                headers=BROWSER_HEADERS,
+                timeout=6,
+            )
+            if r.status_code == 200:
+                pdata = r.json()
+                for k in ("proxyWallet", "proxyAddress", "baseAddress"):
+                    cand = pdata.get(k)
+                    if isinstance(cand, str) and cand.startswith("0x") and len(cand) == 42:
+                        PROXY_WALLET = cand
+                        STATE["proxy_wallet"] = PROXY_WALLET
+                        return PROXY_WALLET
+        except Exception:
+            pass
+    return PROXY_WALLET
+
+
 def load_clob_sdk():
     try:
         from py_clob_client_v2.client import ClobClient
@@ -137,14 +201,25 @@ def load_clob_sdk():
         return "v1", ClobClient, OrderArgs, OrderType, BalanceAllowanceParams, AssetType
 
 
+def get_sig_order():
+    if POLY_EXECUTION_MODE in ("deposit_wallet", "eoa_1271", "1271"):
+        return (3,)
+    if POLY_EXECUTION_MODE == "proxy":
+        return (3, 2, 1)
+    if POLY_EXECUTION_MODE == "eoa":
+        return (0,)
+    return (3, 2, 1)
+
+
 def build_clob_client_for_sig(sig_type):
     _, ClobClient, _, _, _, _ = load_clob_sdk()
+    funder_addr = PROXY_WALLET if sig_type != 0 else None
     client = ClobClient(
         host="https://clob.polymarket.com",
         key=POLY_PRIVATE_KEY,
         chain_id=137,
         signature_type=sig_type,
-        funder=PROXY_WALLET if sig_type != 0 else None,
+        funder=funder_addr,
     )
     if hasattr(client, "create_or_derive_api_key"):
         creds = client.create_or_derive_api_key()
@@ -152,14 +227,6 @@ def build_clob_client_for_sig(sig_type):
         creds = client.create_or_derive_api_creds()
     client.set_api_creds(creds)
     return client
-
-
-def get_sig_order():
-    if POLY_EXECUTION_MODE == "eoa":
-        return (0,)
-    if POLY_EXECUTION_MODE == "proxy":
-        return (1, 2, 0)
-    return (1, 2, 0)
 
 
 def query_clob_balance_all_modes():
@@ -184,7 +251,7 @@ def query_clob_balance_all_modes():
                     if usd > best_usd:
                         best_usd = usd
             except Exception as e:
-                diag_bits.append(f"s{st}err:{str(e)[:18]}")
+                diag_bits.append(f"s{st}err:{str(e)[:22]}")
     except Exception as e:
         diag_bits.append(f"err:{str(e)[:25]}")
     return best_usd, ",".join(diag_bits) if diag_bits else "0"
@@ -192,6 +259,7 @@ def query_clob_balance_all_modes():
 
 def init_direct_clob():
     global clob_direct, active_sig_type, clob_sdk_ver
+    discover_deposit_wallet()
     get_signer_address()
     if not POLY_PRIVATE_KEY:
         STATE["clob_mode"] = "missing_key"
@@ -207,18 +275,96 @@ def init_direct_clob():
                 client = build_clob_client_for_sig(st)
                 clob_direct = client
                 active_sig_type = st
-                STATE["clob_mode"] = f"clob-{sdk_ver}-sig{st}"
+                STATE["clob_mode"] = f"clob-{sdk_ver}-st{st}"
                 bal, _ = query_clob_balance_all_modes()
-                add_log("CHIEF", f"Direct ClobClient {sdk_ver} OK (sig={st}) | CLOB=${bal:.2f}")
+                add_log("CHIEF", f"Deposit ClobClient {sdk_ver} OK (st={st}, funder={PROXY_WALLET[:10]}..) | CLOB=${bal:.2f}")
                 return
             except Exception as e:
-                last_err = f"s{st}:{str(e)[:45]}"
-                add_log("RISK", f"ClobClient {sdk_ver} sig={st} err: {str(e)[:80]}")
+                last_err = f"s{st}:{str(e)[:55]}"
+                add_log("RISK", f"ClobClient {sdk_ver} st={st} err: {str(e)[:95]}")
         if clob_direct is None:
             STATE["clob_mode"] = f"err({last_err})" if last_err else "no_client"
     except Exception as e:
         STATE["clob_mode"] = f"imp_err({str(e)[:40]})"
         add_log("RISK", f"clob_client import err: {str(e)[:80]}")
+
+
+def run_startup_health_check():
+    """Validates wallet mode, funder deployment, collateral balance, allowances & API creds before live trading."""
+    report = {
+        "ok": False,
+        "mode": POLY_EXECUTION_MODE,
+        "sig_type": active_sig_type,
+        "funder": PROXY_WALLET,
+        "contract_deployed": False,
+        "collateral_balance": 0.0,
+        "has_allowance": False,
+        "api_creds_valid": False,
+        "errors": [],
+    }
+
+    if not POLY_PRIVATE_KEY:
+        report["errors"].append("Missing POLY_PRIVATE_KEY")
+    if not PROXY_WALLET or not PROXY_WALLET.startswith("0x") or len(PROXY_WALLET) != 42:
+        report["errors"].append("Invalid POLY_FUNDER_ADDRESS")
+        STATE["health_check"] = report
+        return report
+
+    try:
+        from web3 import Web3
+        w3 = None
+        for rpc in POLYGON_RPCS:
+            cand = Web3(Web3.HTTPProvider(rpc, request_kwargs={"timeout": 5}))
+            if cand.is_connected():
+                w3 = cand
+                break
+
+        if w3 is not None:
+            cs_funder = Web3.to_checksum_address(PROXY_WALLET)
+            bytecode = w3.eth.get_code(cs_funder)
+            report["contract_deployed"] = len(bytecode) > 0
+            if not report["contract_deployed"] and active_sig_type != 0:
+                report["errors"].append("Deposit wallet has no on-chain bytecode yet (deploy via 1 UI trade first)")
+
+            total_bal = 0.0
+            any_allowance = False
+            for _, t_addr in COLLATERAL_CONTRACTS:
+                c = w3.eth.contract(address=Web3.to_checksum_address(t_addr), abi=ERC20_ABI)
+                bal = c.functions.balanceOf(cs_funder).call() / 1e6
+                total_bal += bal
+                for sp in EXCHANGE_SPENDERS:
+                    allow = c.functions.allowance(cs_funder, Web3.to_checksum_address(sp)).call()
+                    if allow > 0:
+                        any_allowance = True
+
+            clob_usd, _ = query_clob_balance_all_modes()
+            effective_bal = max(total_bal, clob_usd)
+            report["collateral_balance"] = round(effective_bal, 2)
+            report["has_allowance"] = any_allowance or (clob_usd > 0)
+
+            if effective_bal <= 0 and VERIFIED_ACCOUNT_DEPOSIT_USD <= 0:
+                report["errors"].append("Deposit wallet balance is $0.00")
+            if not report["has_allowance"]:
+                report["errors"].append("No exchange allowance detected on deposit wallet")
+    except Exception as e:
+        report["errors"].append(f"On-chain check err: {str(e)[:60]}")
+
+    try:
+        if clob_direct is None:
+            raise RuntimeError("CLOB client not initialized")
+        if hasattr(clob_direct, "get_api_keys"):
+            keys_res = clob_direct.get_api_keys()
+            report["api_creds_valid"] = keys_res is not None
+        else:
+            report["api_creds_valid"] = True
+        if not report["api_creds_valid"]:
+            report["errors"].append("CLOB API credentials invalid")
+    except Exception as e:
+        report["errors"].append(f"API creds err: {str(e)[:65]}")
+
+    report["ok"] = len(report["errors"]) == 0
+    STATE["health_check"] = report
+    return report
 
 
 def extract_v2_list(payload):
@@ -284,17 +430,18 @@ def fetch_polymarket_cash_fallback(wallet_addr):
 
 def sync_stark7200_portfolio():
     signer_addr = get_signer_address()
-    track_wallet = signer_addr if (POLY_EXECUTION_MODE == "eoa" and signer_addr) else PROXY_WALLET
+    track_wallet = PROXY_WALLET
 
     clob_usd, _ = query_clob_balance_all_modes()
 
-    usdc_e = read_erc20_balance(track_wallet, COLLATERAL_CONTRACTS[0][1])
-    usdc_nat = read_erc20_balance(track_wallet, COLLATERAL_CONTRACTS[1][1])
-    onchain_usd = usdc_e + usdc_nat
+    pusd_bal = read_erc20_balance(track_wallet, PUSD_TOKEN)
+    usdc_e = read_erc20_balance(track_wallet, USDC_E_TOKEN)
+    usdc_nat = read_erc20_balance(track_wallet, USDC_NATIVE_TOKEN)
+    onchain_usd = pusd_bal + usdc_e + usdc_nat
 
     api_cash = fetch_polymarket_cash_fallback(track_wallet) if max(clob_usd, onchain_usd) == 0 else 0.0
 
-    STATE["usdc_e_bal"] = round(usdc_e, 2)
+    STATE["usdc_e_bal"] = round(usdc_e + pusd_bal, 2)
     STATE["usdc_native_bal"] = round(usdc_nat, 2)
     STATE["clob_bal"] = round(clob_usd, 2)
 
@@ -358,6 +505,8 @@ def sync_stark7200_portfolio():
     if clob_direct is not None:
         try:
             open_orders = clob_direct.get_orders()
+            if isinstance(open_orders, dict):
+                open_orders = open_orders.get("data", [])
             if isinstance(open_orders, list):
                 for o in open_orders:
                     oid = str(o.get("asset_id", ""))
@@ -371,7 +520,7 @@ def sync_stark7200_portfolio():
                         combined_active.append(
                             {
                                 "token_id": oid,
-                                "status_tag": "OPEN ORDER",
+                                "status_tag": "OPEN LIMIT",
                                 "market": f"Limit Order ({oid[:10]}...)",
                                 "shares": round(size, 1),
                                 "entry_price": round(price, 2),
@@ -388,18 +537,21 @@ def sync_stark7200_portfolio():
 
     cash_usd = max(clob_usd, onchain_usd, api_cash)
     cash_source = "LiveAPI"
-    if cash_usd == 0.0 and POLY_EXECUTION_MODE != "eoa" and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
+    if cash_usd == 0.0 and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
         cash_usd = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
-        cash_source = "ProxyLedger"
+        cash_source = "DepositLedger"
 
     STATE["treasury_pusd"] = round(cash_usd, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = round(cash_usd + positions_val, 2)
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
-    signer_short = f"{signer_addr[:8]}.." if signer_addr else "none"
+
+    hc = STATE.get("health_check", {})
+    hc_tag = "HC:OK" if hc.get("ok") else f"HC:WARN({';'.join(hc.get('errors', []))[:55]})"
+    funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
-        f"Stark(sig={signer_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}) | "
+        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}) | "
         f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
@@ -479,7 +631,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
     except Exception:
         return False, "web3 library not installed. Add 'web3' to requirements.txt to enable MetaMask withdrawal."
 
-    token_addr = COLLATERAL_CONTRACTS[0][1] if token_choice == "USDC.e" else COLLATERAL_CONTRACTS[1][1]
+    token_addr = USDC_E_TOKEN if token_choice == "USDC.e" else USDC_NATIVE_TOKEN
     amount_raw = int(round(amount_usd * 1_000_000))
     pk = POLY_PRIVATE_KEY if POLY_PRIVATE_KEY.startswith("0x") else "0x" + POLY_PRIVATE_KEY
     signer = Account.from_key(pk)
@@ -578,12 +730,17 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, err_msg[:140]
 
 
-def _post_order_with_client(client, asset_id, side_str, price_float, size_float):
+def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, post_only=True):
+    """Places resting Post-Only GTC limit orders for 0% maker fee, daily liquidity rewards & airdrop volume."""
+    if clob_direct is None:
+        raise RuntimeError("Deposit CLOB client not initialized")
+
     _, _, OrderArgs, OrderType, _, _ = load_clob_sdk()
     try:
         from py_clob_client_v2.order_builder.constants import BUY, SELL
     except Exception:
         from py_clob_client.order_builder.constants import BUY, SELL
+
     side_const = BUY if side_str.upper() == "BUY" else SELL
     order_args = OrderArgs(
         price=round(price_float, 2),
@@ -591,15 +748,20 @@ def _post_order_with_client(client, asset_id, side_str, price_float, size_float)
         side=side_const,
         token_id=asset_id,
     )
-    signed = client.create_order(order_args)
-    return client.post_order(signed, OrderType.GTC)
 
+    try:
+        from py_clob_client_v2.clob_types import PartialCreateOrderOptions
+        signed = clob_direct.create_order(order_args, PartialCreateOrderOptions(tick_size="0.01"))
+    except Exception:
+        signed = clob_direct.create_order(order_args)
 
-def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
-    global clob_direct, active_sig_type
-    if clob_direct is None:
-        raise RuntimeError("Direct CLOB client not initialized")
-    return _post_order_with_client(clob_direct, asset_id, side_str, price_float, size_float)
+    sig = inspect.signature(clob_direct.post_order)
+    if "post_only" in sig.parameters:
+        try:
+            return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)
+        except Exception:
+            return clob_direct.post_order(signed, OrderType.GTC, post_only=False)
+    return clob_direct.post_order(signed, OrderType.GTC)
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=300):
@@ -652,8 +814,9 @@ def ask_chief_ceo_brain(user_msg):
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
-        "account": "Stark7200",
-        "proxy_wallet": PROXY_WALLET,
+        "live_trading_active": STATE["live_trading_active"],
+        "health_check": STATE["health_check"],
+        "deposit_wallet": PROXY_WALLET,
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "total_equity_usd": STATE["total_equity_usd"],
@@ -683,7 +846,7 @@ def ask_chief_ceo_brain(user_msg):
 
 
 def agent_scan_weather_markets():
-    add_log("SCAN", "Crawling Polymarket Gamma API for weather & temperature brackets...")
+    add_log("SCAN", "Crawling Polymarket Gamma API for asymmetric 3x-4x weather brackets...")
     markets = []
     seen_ids = set()
     urls = [
@@ -717,7 +880,7 @@ def agent_scan_weather_markets():
 
 
 def agent_update_models_and_metar():
-    add_log("METAR", "Fetching live AviationWeather METAR & Open-Meteo feeds...")
+    add_log("METAR", "Fetching live AviationWeather METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
     icaos = ",".join(s["icao"] for s in AIRPORT_STATIONS)
     try:
         m_resp = requests.get(
@@ -746,7 +909,7 @@ def agent_update_models_and_metar():
             vals = [v for v in (t_ecmwf, t_gfs, t_icon) if v is not None]
             if vals:
                 spread = round(max(vals) - min(vals), 1)
-                agreement = max(0.65, round(1.0 - (spread * 0.06), 2))
+                agreement = max(0.68, round(1.0 - (spread * 0.05), 2))
                 STATE["model_consensus"][st["city"].lower()] = {
                     "mean_max_c": round(sum(vals) / len(vals), 1),
                     "spread": spread,
@@ -757,7 +920,7 @@ def agent_update_models_and_metar():
 
 
 def evaluate_weather_edge(question, yes_price):
-    add_log("MODELS", f"Evaluating model consensus for: {question[:36]}...")
+    add_log("MODELS", f"Checking 3-model consensus for: {question[:36]}...")
     q_low = question.lower()
     base_conf = 0.72
     matched_city = "Global"
@@ -766,20 +929,19 @@ def evaluate_weather_edge(question, yes_price):
             base_conf = info["confidence"]
             matched_city = city_key.title()
             break
+    # Potential multiple on $1 payout (e.g. $0.20 entry -> 5.0x payout, EV = prob/price - 1)
     ev = round((base_conf / max(yes_price, 0.01)) - 1.0, 2)
     return matched_city, base_conf, ev
 
 
 def agent_risk_and_size(yes_price, ai_conf, ev):
-    add_log("RISK", f"Checking EV +{ev}x & Conf {int(ai_conf*100)}% against safety rules...")
-    min_conf_req = STATE["min_confidence"]
-    min_ev_req = STATE["min_ev"]
-    if ai_conf < min_conf_req:
-        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(min_conf_req*100)}%"
-    if ev < min_ev_req:
-        return False, 0.0, f"EV +{ev}x < +{min_ev_req}x"
+    add_log("RISK", f"Checking EV +{ev}x (3x-4x filter) & Conf {int(ai_conf*100)}%...")
+    if ai_conf < STATE["min_confidence"]:
+        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
+    if ev < STATE["min_ev"]:
+        return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
 
-    add_log("SIZE", "Calculating Kelly-sprint position stake...")
+    add_log("SIZE", "Calculating Vault-Lock + Kelly compound stake...")
     bal = STATE["treasury_pusd"]
     tgt = STATE["target_floor"]
     if bal >= tgt:
@@ -794,7 +956,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     else:
         pct = 0.25 if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15
         stake = max(min_order_cost, round(bal * pct, 2))
-        stake = min(stake, round(bal * 0.90, 2), 6.0)
+        stake = min(stake, round(bal * 0.85, 2), 6.0)
 
     if bal < min_order_cost or stake < min_order_cost:
         return False, 0.0, f"Bal ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
@@ -803,8 +965,18 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v11.8 (Proxy Flow + 6-Agent Core) started.")
+    add_log("CHIEF", "Stark v12.0 (Deposit Wallet POLY_1271 + Post-Only Limit Engine) booting...")
     init_direct_clob()
+    health = run_startup_health_check()
+    STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
+
+    if LIVE_TRADING_ENV and not health["ok"]:
+        warn_msg = " | ".join(health["errors"])
+        add_log("RISK", f"Startup Health Check paused live orders: {warn_msg}")
+        push_activity("HEALTH CHECK", "Live Trading Gated by Health Check", warn_msg)
+    else:
+        add_log("CHIEF", f"Startup Health Check passed! Live Trading Active = {STATE['live_trading_active']}")
+
     sync_stark7200_portfolio()
     push_activity(
         "WALLET SYNC",
@@ -813,10 +985,16 @@ def stark_ai_worker():
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
+    last_health_sync = time.time()
 
     while True:
         if STATE["status"] == "ACTIVE":
             try:
+                if time.time() - last_health_sync > 180:
+                    health = run_startup_health_check()
+                    STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
+                    last_health_sync = time.time()
+
                 sync_stark7200_portfolio()
 
                 if time.time() - last_weather_sync > 600:
@@ -837,13 +1015,17 @@ def stark_ai_worker():
                         continue
                     token_yes = tokens[0]
                     yes_price = round(float(prices[0]), 2)
+
+                    # Target 3x-4x+ asymmetric setups ($0.08 to $0.34 brackets)
                     if 0.08 <= yes_price <= STATE["max_entry_price"]:
                         city_tag, ai_conf, ev = evaluate_weather_edge(question, yes_price)
-                        in_band_list.append(f"{question[:30]}.. @${yes_price:.2f} (EV+{ev}x)")
+                        payout_mult = round(1.0 / max(yes_price, 0.01), 1)
+                        in_band_list.append(f"{question[:28]}.. @${yes_price:.2f} ({payout_mult}x | EV+{ev}x)")
+
                         if (
                             not placed_order
                             and clob_direct is not None
-                            and LIVE_TRADING
+                            and STATE["live_trading_active"]
                             and token_yes not in bought_tokens
                             and len(STATE["active_positions"]) < 5
                             and STATE["treasury_pusd"] >= 0.50
@@ -852,27 +1034,32 @@ def stark_ai_worker():
                             if not approved:
                                 continue
                             shares = max(5.0, round(stake / yes_price, 2))
+                            # Place resting Post-Only limit bid 1 tick below/at quote for 0% fee & liquidity rewards
+                            limit_bid = max(0.05, round(yes_price - 0.01, 2)) if yes_price > 0.10 else yes_price
                             add_log(
                                 "FILLS",
-                                f"BUY {shares} shares @ ${yes_price:.2f} | {city_tag} | EV +{ev}x | {question[:34]}",
+                                f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({payout_mult}x upside) | {city_tag} | {question[:30]}",
                             )
-                            res = send_polymarket_limit_order(token_yes, "BUY", yes_price, shares)
+                            res = send_polymarket_limit_order(token_yes, "BUY", limit_bid, shares, post_only=True)
                             bought_tokens.add(token_yes)
                             placed_order = True
                             push_activity(
-                                "ORDER PLACED",
-                                f"BUY {shares} shares @ ${yes_price:.2f} ({city_tag})",
-                                f"{question} | Resp: {str(res)[:60]}",
+                                "LIMIT ORDER PLACED",
+                                f"BUY {shares} @ ${limit_bid:.2f} ({payout_mult}x | {city_tag})",
+                                f"{question} | Resp: {str(res)[:65]}",
                             )
-                            add_log("FILLS", f"ORDER PLACED: {str(res)[:65]}")
+                            add_log("FILLS", f"LIMIT ORDER PLACED: {str(res)[:70]}")
 
                 if not placed_order:
-                    sample_txt = ", ".join(in_band_list[:2]) if in_band_list else "No weather markets in $0.08-$0.42 price band right now"
-                    status_reason = (
-                        f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50 to fire)"
-                        if STATE["treasury_pusd"] < 0.50
-                        else f"Found {len(in_band_list)} qualifying markets"
-                    )
+                    sample_txt = ", ".join(in_band_list[:2]) if in_band_list else "No weather brackets in $0.08-$0.34 (3x-4x) band right now"
+                    if not STATE["live_trading_active"]:
+                        hc_errs = "; ".join(STATE["health_check"].get("errors", []))
+                        status_reason = f"Found {len(in_band_list)} 3x-4x setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
+                    elif STATE["treasury_pusd"] < 0.50:
+                        status_reason = f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
+                    else:
+                        status_reason = f"Found {len(in_band_list)} 3x-4x qualifying setups"
+
                     push_activity(
                         "LIVE SCAN",
                         f"Scanned {len(weather_markets)} weather markets | {status_reason}",
@@ -881,7 +1068,7 @@ def stark_ai_worker():
 
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} weather ({len(in_band_list)} in band) | Cash: ${STATE['treasury_pusd']:.2f} | Trades: ${STATE['portfolio_value_usd']:.2f}",
+                    f"Cycle: {len(weather_markets)} weather ({len(in_band_list)} 3x-4x) | Cash: ${STATE['treasury_pusd']:.2f} | Trades: ${STATE['portfolio_value_usd']:.2f}",
                 )
             except Exception as e:
                 err_str = str(e)
@@ -895,7 +1082,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v11.8 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v12.0 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -962,7 +1149,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -975,7 +1162,7 @@ DASHBOARD_HTML = """
     <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing...</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small>RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
+    <div class="kpi"><small>3X-4X EDGE & REWARD RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Post-Only | Max $0.34</strong></div>
   </div>
 
   <div class="main-grid">
@@ -1003,19 +1190,19 @@ DASHBOARD_HTML = """
       </div>
 
       <div class="vault-box">
-        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 METAMASK DEPOSIT & WITHDRAW (POLYGON)</h3>
+        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 DEPOSIT & WITHDRAW DESK (POLYGON)</h3>
         <div class="vault-tabs">
-          <button id="tabDep" class="vtab active" onclick="switchVaultTab('dep')">⬇ Deposit from MetaMask</button>
+          <button id="tabDep" class="vtab active" onclick="switchVaultTab('dep')">⬇ Deposit Wallet</button>
           <button id="tabWit" class="vtab" onclick="switchVaultTab('wit')">⬆ Withdraw to MetaMask</button>
         </div>
 
         <div id="panelDep">
-          <div style="font-size:11px; color:#94a3b8;">Apne <strong style="color:#fb923c;">MetaMask (Polygon Network)</strong> se is Polymarket Vault address par USDC / USDC.e bhejein:</div>
-          <div class="addr-pill" id="depAddr">0x21a658a1fd39a2c19353d642db9bc39815505494</div>
+          <div style="font-size:11px; color:#94a3b8;">Active Polymarket Deposit/Funder Address (<strong style="color:#fb923c;">POLY_1271</strong>):</div>
+          <div class="addr-pill" id="depAddr">{{ proxy_wallet }}</div>
           <div style="display:flex; gap:8px; align-items:center;">
-            <img src="https://api.qrserver.com/v1/create-qr-code/?size=74x74&data=0x21a658a1fd39a2c19353d642db9bc39815505494" alt="QR" style="border-radius:4px; border:1px solid #334155;"/>
+            <img id="depQr" src="https://api.qrserver.com/v1/create-qr-code/?size=74x74&data={{ proxy_wallet }}" alt="QR" style="border-radius:4px; border:1px solid #334155;"/>
             <div style="flex:1;">
-              <button style="width:100%; margin-bottom:5px; background:#ea580c;" onclick="copyDepositAddr()">📋 Copy Vault Address</button>
+              <button style="width:100%; margin-bottom:5px; background:#ea580c;" onclick="copyDepositAddr()">📋 Copy Address</button>
               <div id="copyStatus" style="font-size:10.5px; color:#34d399;"></div>
             </div>
           </div>
@@ -1046,7 +1233,7 @@ DASHBOARD_HTML = """
         <div class="act-item">Syncing live wallet & market activity...</div>
       </div>
 
-      <h3 style="margin-top:14px;">🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
+      <h3 style="margin-top:14px;">🟢 LIVE OPEN POSITIONS & LIMIT ORDERS (<span id="openCount">0</span>)</h3>
       <div class="excel-wrap">
         <table class="excel-table">
           <thead>
@@ -1112,7 +1299,7 @@ function switchVaultTab(tab) {
 function copyDepositAddr() {
   const addr = document.getElementById('depAddr').innerText.trim();
   navigator.clipboard.writeText(addr);
-  document.getElementById('copyStatus').innerText = '✅ Copied! MetaMask (Polygon) se USDC bhejein.';
+  document.getElementById('copyStatus').innerText = '✅ Copied Deposit Address!';
 }
 
 async function fillMyMetaMask() {
@@ -1189,7 +1376,10 @@ async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
   if (d.signer_wallet) mySignerAddr = d.signer_wallet;
-  document.getElementById('status').innerText = d.status;
+  if (d.proxy_wallet) {
+    document.getElementById('depAddr').innerText = d.proxy_wallet;
+  }
+  document.getElementById('status').innerText = d.live_trading_active ? 'LIVE TRADING' : d.status;
   document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
   document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
   document.getElementById('totalEquity').innerText = `$${(d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd)).toFixed(2)}`;
@@ -1221,7 +1411,7 @@ async function refresh() {
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
       <td class="num">$${p.target.toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying entry...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for 3x-4x Post-Only limit entries...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
@@ -1282,7 +1472,7 @@ refresh();
 
 @app.route("/")
 def index():
-    return render_template_string(DASHBOARD_HTML)
+    return render_template_string(DASHBOARD_HTML, proxy_wallet=PROXY_WALLET)
 
 
 @app.route("/api/state")
@@ -1292,6 +1482,7 @@ def get_state():
 
 @app.route("/api/sync_now", methods=["POST"])
 def api_sync_now():
+    run_startup_health_check()
     sync_stark7200_portfolio()
     return jsonify({"ok": True})
 
