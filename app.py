@@ -85,7 +85,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v11.1 live hai! MetaMask-only Deposit & Withdrawal Desk, Live Wallet Activity Radar, aur Excel ledger sab active hain."
+            "text": "Boss, Stark AI v11.2 live hai! Duplicate closed trades bug fixed, clean Excel export, aur fast Sync button active hain."
         }
     ],
 }
@@ -142,15 +142,13 @@ def query_clob_balance_all_modes():
                 if isinstance(res, dict):
                     raw_b = float(res.get("balance", 0) or 0)
                     usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                    diag_bits.append(f"s{st}=${usd:.2f}(raw={int(raw_b)})")
+                    diag_bits.append(f"s{st}=${usd:.2f}")
                     if usd > best_usd:
                         best_usd = usd
-                else:
-                    diag_bits.append(f"s{st}:{str(res)[:20]}")
             except Exception as e:
-                diag_bits.append(f"s{st}err:{str(e)[:28]}")
+                diag_bits.append(f"s{st}err:{str(e)[:20]}")
     except Exception as e:
-        diag_bits.append(f"err:{str(e)[:30]}")
+        diag_bits.append(f"err:{str(e)[:25]}")
     return best_usd, ",".join(diag_bits) if diag_bits else "0"
 
 
@@ -216,12 +214,38 @@ def read_erc20_balance(wallet_addr, token_addr):
                     "params": [{"to": token_addr, "data": call_data}, "latest"],
                     "id": 1,
                 },
-                timeout=5,
+                timeout=4,
             )
             if r.status_code == 200 and "result" in r.json():
                 hex_val = r.json()["result"]
                 if hex_val and hex_val != "0x":
                     return int(hex_val, 16) / 1_000_000.0
+        except Exception:
+            continue
+    return 0.0
+
+
+def fetch_polymarket_cash_fallback(wallet_addr):
+    # Check Polymarket public balance/portfolio endpoints for proxy wallet cash
+    for url in (
+        f"https://data-api.polymarket.com/value?user={wallet_addr}",
+        f"https://data-api.polymarket.com/v2/portfolio-value?user={wallet_addr}",
+        f"https://gamma-api.polymarket.com/users/{wallet_addr}",
+    ):
+        try:
+            r = requests.get(url, headers=BROWSER_HEADERS, timeout=6)
+            if r.status_code == 200:
+                js = r.json()
+                if isinstance(js, list) and js:
+                    js = js[0]
+                if isinstance(js, dict):
+                    d = js.get("data", js)
+                    if isinstance(d, list) and d:
+                        d = d[0]
+                    if isinstance(d, dict):
+                        for k in ("cash", "availableCash", "available_cash", "balance", "usdcBalance"):
+                            if d.get(k) is not None and float(d.get(k) or 0) > 0:
+                                return float(d[k])
         except Exception:
             continue
     return 0.0
@@ -236,34 +260,14 @@ def sync_stark7200_portfolio():
     usdc_nat = read_erc20_balance(PROXY_WALLET, COLLATERAL_CONTRACTS[1][1])
     onchain_usd = usdc_e + usdc_nat
 
+    # 3. Public API cash fallback if CLOB/OnChain return 0
+    api_cash = fetch_polymarket_cash_fallback(PROXY_WALLET) if max(clob_usd, onchain_usd) == 0 else 0.0
+
     STATE["usdc_e_bal"] = round(usdc_e, 2)
     STATE["usdc_native_bal"] = round(usdc_nat, 2)
     STATE["clob_bal"] = round(clob_usd, 2)
 
-    cash_usd = max(clob_usd, onchain_usd)
-
-    # 3. Polymarket Data API v2 Portfolio Value
-    total_port_val = 0.0
-    for val_url in (
-        f"https://data-api.polymarket.com/v2/portfolio-value?user={PROXY_WALLET}",
-        f"https://data-api.polymarket.com/v2/value?user={PROXY_WALLET}",
-    ):
-        try:
-            v_resp = requests.get(val_url, headers=BROWSER_HEADERS, timeout=8)
-            if v_resp.status_code == 200:
-                v_json = v_resp.json()
-                if isinstance(v_json, dict):
-                    d_obj = v_json.get("data", v_json)
-                    if isinstance(d_obj, list) and d_obj:
-                        total_port_val = float(d_obj[0].get("value") or d_obj[0].get("total_value") or 0)
-                    elif isinstance(d_obj, dict):
-                        total_port_val = float(d_obj.get("value") or d_obj.get("total_value") or 0)
-                elif isinstance(v_json, list) and v_json:
-                    total_port_val = float(v_json[0].get("value") or 0)
-                if total_port_val > 0:
-                    break
-        except Exception:
-            continue
+    cash_usd = max(clob_usd, onchain_usd, api_cash)
 
     # 4. Polymarket Data API v2 Open Positions
     combined_active = []
@@ -355,9 +359,6 @@ def sync_stark7200_portfolio():
         except Exception:
             pass
 
-    if positions_val == 0.0 and total_port_val > 0:
-        positions_val = total_port_val
-
     STATE["treasury_pusd"] = round(cash_usd, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = round(cash_usd + positions_val, 2)
@@ -370,42 +371,67 @@ def sync_stark7200_portfolio():
         f"Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
-    # 6. Closed Positions & Trades History
-    for hist_url in (
-        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=CLOSED",
-        f"https://data-api.polymarket.com/v2/trades?user={PROXY_WALLET}&limit=20",
-    ):
-        try:
-            c_resp = requests.get(hist_url, headers=BROWSER_HEADERS, timeout=8)
-            if c_resp.status_code == 200:
-                existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
-                for item in extract_v2_list(c_resp.json()):
-                    title = str(item.get("title") or item.get("question") or "Market Trade")[:46]
-                    raw_ts = item.get("timestamp") or item.get("created_at") or ""
-                    if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
-                        ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
-                    else:
-                        ts = str(raw_ts or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M"))[:16]
-                    if (title, ts) in existing_keys:
-                        continue
-                    avg_p = round(float(item.get("avgPrice") or item.get("avg_price") or item.get("price") or 0.15), 2)
-                    exit_p = round(float(item.get("curPrice") or item.get("cur_price") or item.get("price") or 0.0), 2)
-                    pnl = round(float(item.get("realizedPnl") or item.get("realized_pnl") or 0.0), 2)
-                    stake = round(float(item.get("totalBought") or item.get("total_bought") or item.get("usdcSize") or 0.0), 2)
-                    STATE["closed_trades"].append(
-                        {
-                            "timestamp": ts,
-                            "market": title,
-                            "entry": avg_p,
-                            "exit": exit_p,
-                            "stake": stake,
-                            "pnl": pnl,
-                            "loss_reason": "",
-                        }
-                    )
-                    existing_keys.add((title, ts))
-        except Exception:
-            pass
+    # 6. Clean Deduplicated Closed Positions (Rebuilt cleanly on every sync — NO duplicates)
+    try:
+        c_resp = requests.get(
+            f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=CLOSED",
+            headers=BROWSER_HEADERS,
+            timeout=8,
+        )
+        if c_resp.status_code == 200:
+            clean_closed = []
+            seen_closed_ids = set()
+            for item in extract_v2_list(c_resp.json()):
+                uniq_id = str(
+                    item.get("asset")
+                    or item.get("asset_id")
+                    or item.get("conditionId")
+                    or item.get("condition_id")
+                    or item.get("title")
+                    or ""
+                )
+                outcome = str(item.get("outcome") or "")
+                dedup_key = f"{uniq_id}:{outcome}"
+                if not uniq_id or dedup_key in seen_closed_ids:
+                    continue
+                seen_closed_ids.add(dedup_key)
+
+                title = str(item.get("title") or item.get("question") or "Closed Position")[:46]
+                if outcome:
+                    title = f"{title[:36]} ({outcome})"
+
+                raw_ts = item.get("timestamp") or item.get("endDate") or item.get("created_at") or ""
+                if isinstance(raw_ts, (int, float)) and raw_ts > 1_000_000_000:
+                    ts = datetime.fromtimestamp(raw_ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M")
+                elif raw_ts:
+                    ts = str(raw_ts)[:16]
+                else:
+                    ts = "Settled"
+
+                avg_p = round(float(item.get("avgPrice") or item.get("avg_price") or item.get("price") or 0.0), 2)
+                exit_p = round(float(item.get("curPrice") or item.get("cur_price") or 0.0), 2)
+                pnl = round(float(item.get("realizedPnl") or item.get("realized_pnl") or 0.0), 2)
+                stake = round(
+                    float(item.get("totalBought") or item.get("total_bought") or item.get("initialValue") or 0.0),
+                    2,
+                )
+                if stake == 0.0 and pnl < 0:
+                    stake = round(abs(pnl), 2)
+
+                clean_closed.append(
+                    {
+                        "timestamp": ts,
+                        "market": title,
+                        "entry": avg_p,
+                        "exit": exit_p,
+                        "stake": stake,
+                        "pnl": pnl,
+                        "loss_reason": "",
+                    }
+                )
+            STATE["closed_trades"] = clean_closed
+    except Exception as e:
+        add_log("RISK", f"Closed positions sync err: {str(e)[:80]}")
 
 
 def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e"):
@@ -738,7 +764,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v11.1 (MetaMask-Only Vault + Live Activity Radar) started.")
+    add_log("CHIEF", "Stark AI v11.2 (Clean Deduplicated Ledger + Live Sync) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
@@ -829,7 +855,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v11.1 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v11.2 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -889,6 +915,7 @@ DASHBOARD_HTML = """
     .orbit-ring { transform-box: fill-box; transform-origin: center; animation: ringRotate 18s linear infinite; }
 
     button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
+    button:disabled { opacity: 0.6; cursor: not-allowed; }
     .logbox { height:135px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
     .chatbox { height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
     .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
@@ -899,9 +926,9 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v11.1</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v11.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
-      <button onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
+      <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
   </div>
@@ -940,7 +967,7 @@ DASHBOARD_HTML = """
         ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
       </div>
 
-      <!-- METAMASK-ONLY DEPOSIT & WITHDRAWAL SECTION (NO VPN NEEDED) -->
+      <!-- METAMASK-ONLY DEPOSIT & WITHDRAWAL SECTION -->
       <div class="vault-box">
         <h3 style="margin-bottom:8px; color:#fb923c;">🦊 METAMASK DEPOSIT & WITHDRAW (POLYGON)</h3>
         <div class="vault-tabs">
@@ -1088,8 +1115,21 @@ async function submitWithdraw() {
 }
 
 async function forceSyncNow() {
-  await fetch('/api/sync_now', {method: 'POST'});
-  await refresh();
+  const btn = document.getElementById('syncBtn');
+  btn.disabled = true;
+  btn.innerText = '⏳ Syncing...';
+  try {
+    await fetch('/api/sync_now', {method: 'POST'});
+    await refresh();
+    btn.innerText = '✅ Synced!';
+  } catch (e) {
+    btn.innerText = '❌ Sync Error';
+  } finally {
+    setTimeout(() => {
+      btn.disabled = false;
+      btn.innerText = '🔄 Sync Wallet Now';
+    }, 1500);
+  }
 }
 
 function highlightAgentVisual(activeName) {
