@@ -2,6 +2,5 @@ flask
 gunicorn
 requests
 openpyxl
-polymarket-client
-py-clob-client
+py-clob-client-v2
 web3
