@@ -806,7 +806,7 @@ def run_loss_post_mortem(trade_rec, loss_key):
     push_activity("POST-MORTEM", f"Loss Analyzed & Rule Upgraded: {trade_rec['market'][:32]}", lesson_txt, persistent=True)
 
 
-def sync_stark_eoa_portfolio():
+def sync_stark7200_portfolio():
     get_signer_address()
     track_wallet = PROXY_WALLET
 
@@ -1071,7 +1071,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
     if amount_usd <= 0:
         return False, "Amount must be greater than $0."
 
-    sync_stark_eoa_portfolio()
+    sync_stark7200_portfolio()
     avail = float(STATE.get("available_to_withdraw_usd", 0.0) or 0.0)
     if avail > 0 and amount_usd > avail + 0.01:
         return False, f"Amount ${amount_usd:.2f} exceeds Available to Withdraw ${avail:.2f}."
@@ -1175,7 +1175,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         add_log("FILLS", f"METAMASK WITHDRAWAL SENT: ${amount_usd:.2f} {token_choice} -> {to_address[:10]}.. | Tx: {tx_hex[:16]}..")
         push_activity("WITHDRAW", f"Sent ${amount_usd:.2f} {token_choice} to MetaMask", f"To: {to_address} | Tx: {tx_hex}", persistent=True)
         time.sleep(2)
-        sync_stark_eoa_portfolio()
+        sync_stark7200_portfolio()
         return True, f"https://polygonscan.com/tx/{tx_hex}"
     except Exception as e:
         err_msg = str(e)
@@ -1194,9 +1194,12 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
         from py_clob_client.order_builder.constants import BUY, SELL
 
     side_const = BUY if side_str.upper() == "BUY" else SELL
+    clean_price = round(max(0.01, min(0.99, float(price_float))), 2)
+    clean_size = float(max(5, int(round(float(size_float)))))
+
     order_args = OrderArgs(
-        price=round(price_float, 2),
-        size=round(size_float, 2),
+        price=clean_price,
+        size=clean_size,
         side=side_const,
         token_id=asset_id,
     )
@@ -1274,7 +1277,7 @@ def ask_chief_ceo_brain(user_msg):
 
     if action_notes:
         try:
-            sync_stark_eoa_portfolio()
+            sync_stark7200_portfolio()
         except Exception:
             pass
 
@@ -1474,9 +1477,9 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
     return True, stake, "Approved"
 
 
-def stark_eoa_worker():
+def stark_ai_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk booting (Exact Target Parsing + Vault Lock Reset + Order Sync + Multi-Trade Guard + Live P/L)...")
+    add_log("CHIEF", "Stark-EOA desk booting (Target/Archive Fix + Order Sync + Multi-Trade Guard + Live P/L)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1488,7 +1491,7 @@ def stark_eoa_worker():
     else:
         add_log("CHIEF", f"Startup Health Check passed! Live Trading Active = {STATE['live_trading_active']}")
 
-    sync_stark_eoa_portfolio()
+    sync_stark7200_portfolio()
     push_activity(
         "WALLET SYNC",
         f"Stark-EOA Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
@@ -1506,7 +1509,7 @@ def stark_eoa_worker():
                     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
                     last_health_sync = time.time()
 
-                sync_stark_eoa_portfolio()
+                sync_stark7200_portfolio()
                 bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
 
                 if time.time() - last_weather_sync > 300:
@@ -1638,7 +1641,7 @@ def stark_eoa_worker():
                             add_log("FILLS", f"LIMIT ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
 
                 if orders_placed_this_cycle > 0:
-                    sync_stark_eoa_portfolio()
+                    sync_stark7200_portfolio()
 
                 sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "No strong weather brackets right now (no random trade)"
                 if not STATE["live_trading_active"]:
@@ -2108,7 +2111,7 @@ def get_state():
 @app.route("/api/sync_now", methods=["POST"])
 def api_sync_now():
     run_startup_health_check()
-    sync_stark_eoa_portfolio()
+    sync_stark7200_portfolio()
     return jsonify({"ok": True})
 
 
@@ -2162,7 +2165,7 @@ def download_tax():
     return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
 
 
-threading.Thread(target=stark_eoa_worker, daemon=True).start()
+threading.Thread(target=stark_ai_worker, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
