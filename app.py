@@ -14,10 +14,17 @@ from flask import Flask, jsonify, request, send_file, render_template_string
 app = Flask(__name__)
 
 # --- LOCKED PROXY WALLET & ENVIRONMENT VARIABLES ---
-PROXY_WALLET = "0x21a658a1fd39a2c19353d642db9bc39815505494"
+PROXY_WALLET = "0x21a658a1fd39a2c19353d642Db9bc39815505494"
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
+
+BROWSER_HEADERS = {
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "Accept": "application/json",
+    "Origin": "https://polymarket.com",
+    "Referer": "https://polymarket.com/",
+}
 
 POLYGON_RPCS = [
     "https://polygon-bor-rpc.publicnode.com",
@@ -60,8 +67,8 @@ STATE = {
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
     "proxy_wallet": PROXY_WALLET,
-    "sig_type_used": 1,
-    "diagnostic_note": "Connecting to Stark7200 (0x21a658a1...5494)...",
+    "clob_mode": "init",
+    "diagnostic_note": "Connecting to Stark7200 via Direct CLOB + Browser Headers...",
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -70,13 +77,13 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v10.6 live hai! Stark7200 (0x21a658a1...5494) ka CLOB cash aur live portfolio sync ho raha hai."
+            "text": "Boss, Stark AI v10.7 live hai! Direct CLOB client (sig_type=1) aur Browser Headers ke saath Stark7200 sync ho raha hai."
         }
     ],
 }
 
-public_client = None
-secure_client = None
+clob_direct = None
+secure_fallback = None
 
 
 def add_log(agent, msg):
@@ -88,96 +95,85 @@ def add_log(agent, msg):
     print(entry, flush=True)
 
 
-def query_clob_collateral_usd(client_obj):
-    if not client_obj:
-        return 0.0
-    targets = [client_obj]
-    for sub_attr in ("_client", "clob_client", "client"):
-        sub = getattr(client_obj, sub_attr, None)
-        if sub is not None:
-            targets.append(sub)
-
-    params_obj = None
-    try:
-        from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
-        params_obj = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-    except Exception:
-        try:
-            from polymarket.clob_types import BalanceAllowanceParams, AssetType
-            params_obj = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-        except Exception:
-            pass
-
-    for obj in targets:
-        fn = getattr(obj, "get_balance_allowance", None)
-        if not callable(fn):
-            continue
-        variants = []
-        if params_obj is not None:
-            variants.append(lambda: fn(params_obj))
-            variants.append(lambda: fn(params=params_obj))
-        variants.append(lambda: fn())
-        for call_fn in variants:
-            try:
-                res = call_fn()
-                if isinstance(res, dict) and "balance" in res:
-                    raw_b = float(res["balance"])
-                    return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-            except Exception:
-                continue
-    return 0.0
-
-
-def init_stark7200_client():
-    global public_client, secure_client
-    try:
-        from polymarket import PublicClient, SecureClient
-        if public_client is None:
-            public_client = PublicClient()
-    except Exception as e:
-        add_log("RISK", f"PublicClient err: {str(e)[:80]}")
-        return
-
+def init_direct_clob():
+    global clob_direct, secure_fallback
     if not POLY_PRIVATE_KEY:
         add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
         return
 
-    # Stark7200 uses Magic/Email Proxy (sig_type=1) first, then Browser Proxy (sig_type=2)
-    for st in (1, 2):
-        try:
-            c = SecureClient.create(
-                private_key=POLY_PRIVATE_KEY,
-                wallet=PROXY_WALLET,
-                signature_type=st,
-            )
-            clob_b = query_clob_collateral_usd(c)
-            secure_client = c
-            STATE["sig_type_used"] = st
-            add_log("CHIEF", f"Stark7200 Authenticated (sig_type={st}) | CLOB Cash: ${clob_b:.2f}")
-            if clob_b > 0:
-                return
-        except TypeError:
+    # 1. Try official py_clob_client directly with signature_type=1 (Magic/Email proxy) & 2
+    try:
+        from py_clob_client.client import ClobClient
+        for st in (1, 2):
             try:
-                c = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=PROXY_WALLET)
-                for sub_name in ("_client", "clob_client", "client"):
-                    sub = getattr(c, sub_name, None)
-                    if sub and hasattr(sub, "builder"):
-                        sub.builder.sig_type = st
-                        sub.builder.funder = PROXY_WALLET
-                clob_b = query_clob_collateral_usd(c)
-                secure_client = c
-                STATE["sig_type_used"] = f"patched-{st}"
-                add_log("CHIEF", f"Stark7200 Patched (sig_type={st}) | CLOB Cash: ${clob_b:.2f}")
-                if clob_b > 0:
+                client = ClobClient(
+                    host="https://clob.polymarket.com",
+                    key=POLY_PRIVATE_KEY,
+                    chain_id=137,
+                    signature_type=st,
+                    funder=PROXY_WALLET,
+                )
+                creds = client.create_or_derive_api_creds()
+                client.set_api_creds(creds)
+                clob_direct = client
+                STATE["clob_mode"] = f"py-clob-sig{st}"
+                add_log("CHIEF", f"Direct ClobClient OK (sig_type={st}) | Funder: {PROXY_WALLET[:10]}..")
+                # Test balance immediately
+                b = query_clob_balance_direct()
+                if b > 0:
                     return
-            except Exception as e2:
-                add_log("RISK", f"Patch err: {str(e2)[:90]}")
+            except Exception as e:
+                add_log("RISK", f"ClobClient sig={st} err: {str(e)[:90]}")
+    except Exception as e:
+        add_log("RISK", f"py_clob_client import err: {str(e)[:80]}")
+
+    # 2. Fallback to polymarket SecureClient
+    try:
+        from polymarket import SecureClient
+        secure_fallback = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=PROXY_WALLET)
+        if clob_direct is None:
+            STATE["clob_mode"] = "secure-fallback"
+    except Exception as e:
+        add_log("RISK", f"SecureClient fallback err: {str(e)[:80]}")
+
+
+def query_clob_balance_direct():
+    # Try direct py_clob_client first
+    if clob_direct is not None:
+        try:
+            from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
+            res = clob_direct.get_balance_allowance(
+                params=BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+            )
+            if isinstance(res, dict) and "balance" in res:
+                raw_b = float(res["balance"])
+                return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
         except Exception as e:
-            add_log("RISK", f"sig_type={st} err: {str(e)[:90]}")
+            add_log("RISK", f"CLOB balance read err: {str(e)[:80]}")
+
+    # Try fallback client
+    if secure_fallback is not None:
+        for attr in ("_client", "clob_client", "client"):
+            sub = getattr(secure_fallback, attr, None)
+            if sub and hasattr(sub, "get_balance_allowance"):
+                try:
+                    from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
+                    res = sub.get_balance_allowance(
+                        params=BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
+                    )
+                    if isinstance(res, dict) and "balance" in res:
+                        raw_b = float(res["balance"])
+                        return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
+                except Exception:
+                    pass
+    return 0.0
 
 
 def sync_stark7200_portfolio():
-    # 1. On-chain Polygon USDC.e / USDC check
+    # 1. CLOB Collateral Cash
+    clob_usd = query_clob_balance_direct()
+
+    # 2. On-chain Polygon USDC.e / USDC check
     clean_addr = PROXY_WALLET[2:].lower().zfill(64)
     call_data = "0x70a08231" + clean_addr
     onchain_usd = 0.0
@@ -202,103 +198,103 @@ def sync_stark7200_portfolio():
             except Exception:
                 continue
 
-    # 2. Polymarket CLOB Collateral check
-    clob_usd = query_clob_collateral_usd(secure_client)
-    cash_usd = max(onchain_usd, clob_usd)
+    cash_usd = max(clob_usd, onchain_usd)
 
-    # 3. Polymarket Data API Total Portfolio Value (lowercase address)
+    # 3. Polymarket Data API with Browser Headers (try both checksum & lowercase)
+    api_status = "ok"
     total_port_val = 0.0
-    try:
-        v_resp = requests.get(f"https://data-api.polymarket.com/value?user={PROXY_WALLET}", timeout=8)
-        if v_resp.status_code == 200 and isinstance(v_resp.json(), list) and v_resp.json():
-            total_port_val = float(v_resp.json()[0].get("value", 0))
-    except Exception:
-        pass
+    for addr_fmt in (PROXY_WALLET, PROXY_WALLET.lower()):
+        try:
+            v_resp = requests.get(
+                f"https://data-api.polymarket.com/value?user={addr_fmt}",
+                headers=BROWSER_HEADERS,
+                timeout=8,
+            )
+            api_status = f"val:{v_resp.status_code}"
+            if v_resp.status_code == 200 and isinstance(v_resp.json(), list) and v_resp.json():
+                val = float(v_resp.json()[0].get("value", 0))
+                if val > total_port_val:
+                    total_port_val = val
+                    break
+        except Exception as e:
+            api_status = f"val_err:{str(e)[:25]}"
 
-    # 4. Active Open Positions (lowercase address)
+    # 4. Active Open Positions with Browser Headers
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
-    try:
-        resp = requests.get(
-            f"https://data-api.polymarket.com/positions?user={PROXY_WALLET}&sizeThreshold=0.001",
-            timeout=8,
-        )
-        if resp.status_code == 200:
-            for item in resp.json():
-                asset_id = str(item.get("asset", ""))
-                size = float(item.get("size", 0))
-                if not asset_id or size <= 0 or asset_id in seen_tokens:
-                    continue
-                avg_price = float(item.get("avgPrice", 0.15))
-                cur_price = float(item.get("curPrice", avg_price))
-                title = item.get("title", "Active Position")[:46]
-                stake = round(size * avg_price, 2)
-                cur_val = round(size * cur_price, 2)
-                pnl = round((cur_price - avg_price) * size, 2)
-                positions_val += cur_val
-                combined_active.append(
-                    {
-                        "token_id": asset_id,
-                        "status_tag": "FILLED",
-                        "market": title,
-                        "entry_price": round(avg_price, 2),
-                        "current_price": round(cur_price, 2),
-                        "shares": round(size, 2),
-                        "stake": stake,
-                        "target": STATE["auto_tp_price"],
-                        "unrealized_pnl": pnl,
-                    }
-                )
-                seen_tokens.add(asset_id)
-    except Exception as e:
-        add_log("RISK", f"Positions fetch err: {str(e)[:80]}")
-
-    # 5. Unfilled Open Limit Orders from CLOB
-    if secure_client and hasattr(secure_client, "get_orders"):
+    for addr_fmt in (PROXY_WALLET, PROXY_WALLET.lower()):
         try:
-            raw_orders = secure_client.get_orders()
-            open_orders = (
-                raw_orders.get("data", [])
-                if isinstance(raw_orders, dict)
-                else (raw_orders if isinstance(raw_orders, list) else [])
+            resp = requests.get(
+                f"https://data-api.polymarket.com/positions?user={addr_fmt}&sizeThreshold=0.001",
+                headers=BROWSER_HEADERS,
+                timeout=8,
             )
-            for o in open_orders:
-                oid = str(
-                    getattr(o, "asset_id", "")
-                    or (o.get("asset_id") if isinstance(o, dict) else "")
-                )
-                if not oid or oid in seen_tokens:
-                    continue
-                price = float(
-                    getattr(o, "price", 0)
-                    or (o.get("price", 0) if isinstance(o, dict) else 0)
-                )
-                size = float(
-                    getattr(o, "original_size", 0)
-                    or (o.get("original_size", 0) if isinstance(o, dict) else 0)
-                )
-                if size > 0:
-                    locked_val = round(price * size, 2)
-                    positions_val += locked_val
-                    combined_active.append(
-                        {
-                            "token_id": oid,
-                            "status_tag": "OPEN ORDER",
-                            "market": f"Limit Order ({oid[:10]}...)",
-                            "entry_price": round(price, 2),
-                            "current_price": round(price, 2),
-                            "shares": round(size, 2),
-                            "stake": locked_val,
-                            "target": STATE["auto_tp_price"],
-                            "unrealized_pnl": 0.0,
-                        }
-                    )
-                    seen_tokens.add(oid)
+            api_status += f" pos:{resp.status_code}"
+            if resp.status_code == 200:
+                items = resp.json()
+                if isinstance(items, list) and items:
+                    for item in items:
+                        asset_id = str(item.get("asset", ""))
+                        size = float(item.get("size", 0))
+                        if not asset_id or size <= 0 or asset_id in seen_tokens:
+                            continue
+                        avg_price = float(item.get("avgPrice", 0.15))
+                        cur_price = float(item.get("curPrice", avg_price))
+                        title = item.get("title", "Active Position")[:46]
+                        stake = round(size * avg_price, 2)
+                        cur_val = round(size * cur_price, 2)
+                        pnl = round((cur_price - avg_price) * size, 2)
+                        positions_val += cur_val
+                        combined_active.append(
+                            {
+                                "token_id": asset_id,
+                                "status_tag": "FILLED",
+                                "market": title,
+                                "entry_price": round(avg_price, 2),
+                                "current_price": round(cur_price, 2),
+                                "shares": round(size, 2),
+                                "stake": stake,
+                                "target": STATE["auto_tp_price"],
+                                "unrealized_pnl": pnl,
+                            }
+                        )
+                        seen_tokens.add(asset_id)
+                    break
+        except Exception as e:
+            api_status += f" pos_err:{str(e)[:25]}"
+
+    # 5. Open Limit Orders from CLOB
+    if clob_direct is not None:
+        try:
+            open_orders = clob_direct.get_orders()
+            if isinstance(open_orders, list):
+                for o in open_orders:
+                    oid = str(o.get("asset_id", ""))
+                    if not oid or oid in seen_tokens:
+                        continue
+                    price = float(o.get("price", 0))
+                    size = float(o.get("original_size", 0))
+                    if size > 0:
+                        locked_val = round(price * size, 2)
+                        positions_val += locked_val
+                        combined_active.append(
+                            {
+                                "token_id": oid,
+                                "status_tag": "OPEN ORDER",
+                                "market": f"Limit Order ({oid[:10]}...)",
+                                "entry_price": round(price, 2),
+                                "current_price": round(price, 2),
+                                "shares": round(size, 2),
+                                "stake": locked_val,
+                                "target": STATE["auto_tp_price"],
+                                "unrealized_pnl": 0.0,
+                            }
+                        )
+                        seen_tokens.add(oid)
         except Exception:
             pass
 
-    # Derive Free Cash if Polymarket /value reports total equity (Cash + Positions)
     if cash_usd == 0.0 and total_port_val > positions_val:
         cash_usd = round(total_port_val - positions_val, 2)
 
@@ -307,15 +303,17 @@ def sync_stark7200_portfolio():
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
     STATE["diagnostic_note"] = (
-        f"Stark7200 ({PROXY_WALLET[:10]}.. | sig={STATE['sig_type_used']}) | "
-        f"Free Cash=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total Equity=${max(total_port_val, cash_usd + positions_val):.2f}"
+        f"Stark7200 ({STATE['clob_mode']} | {api_status}) | "
+        f"CLOB=${clob_usd:.2f} | OnChain=${onchain_usd:.2f} | Pos=${positions_val:.2f} | ValAPI=${total_port_val:.2f}"
     )
 
-    # 6. Closed / Trade History
+    # 6. Trade / Closed History
     for ep in ("closed-positions", "activity"):
         try:
             c_resp = requests.get(
-                f"https://data-api.polymarket.com/{ep}?user={PROXY_WALLET}&limit=20", timeout=8
+                f"https://data-api.polymarket.com/{ep}?user={PROXY_WALLET}&limit=20",
+                headers=BROWSER_HEADERS,
+                timeout=8,
             )
             if c_resp.status_code == 200:
                 existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
@@ -351,19 +349,27 @@ def sync_stark7200_portfolio():
 
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
-    price_dec = Decimal(str(round(price_float, 2)))
-    size_dec = Decimal(str(round(size_float, 2)))
-    if hasattr(secure_client, "place_limit_order"):
-        return secure_client.place_limit_order(
-            asset_id=asset_id, side=side_str, price=price_dec, size=size_dec
+    if clob_direct is not None:
+        from py_clob_client.clob_types import OrderArgs, OrderType
+        from py_clob_client.order_builder.constants import BUY, SELL
+        side_const = BUY if side_str.upper() == "BUY" else SELL
+        order_args = OrderArgs(
+            price=round(price_float, 2),
+            size=round(size_float, 2),
+            side=side_const,
+            token_id=asset_id,
         )
-    signed = secure_client.create_limit_order(
-        asset_id=asset_id, side=side_str, price=price_dec, size=size_dec
-    )
-    for fn in ("submit_order", "post_order", "send_order"):
-        if hasattr(secure_client, fn):
-            return getattr(secure_client, fn)(signed)
-    raise RuntimeError("No order submission method found on SecureClient")
+        signed = clob_direct.create_order(order_args)
+        return clob_direct.post_order(signed, OrderType.GTC)
+
+    if secure_fallback is not None:
+        price_dec = Decimal(str(round(price_float, 2)))
+        size_dec = Decimal(str(round(size_float, 2)))
+        if hasattr(secure_fallback, "place_limit_order"):
+            return secure_fallback.place_limit_order(
+                asset_id=asset_id, side=side_str, price=price_dec, size=size_dec
+            )
+    raise RuntimeError("No active CLOB order client available")
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=300):
@@ -456,7 +462,7 @@ def agent_scan_weather_markets():
     ]
     for url in urls:
         try:
-            resp = requests.get(url, timeout=8)
+            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=8)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -563,8 +569,8 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v10.6 (Stark7200 Lowercase Proxy + CLOB Sync) started.")
-    init_stark7200_client()
+    add_log("CHIEF", "Stark AI v10.7 (Direct py-clob-client + Browser Headers) started.")
+    init_direct_clob()
     sync_stark7200_portfolio()
     add_log("CHIEF", f"Portfolio Sync: {STATE['diagnostic_note']}")
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -582,7 +588,7 @@ def stark_ai_worker():
                 weather_markets = agent_scan_weather_markets()
                 candidates = 0
                 if (
-                    secure_client
+                    (clob_direct is not None or secure_fallback is not None)
                     and LIVE_TRADING
                     and len(STATE["active_positions"]) < 5
                     and STATE["treasury_pusd"] >= 0.50
@@ -629,7 +635,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v10.6 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v10.7 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -659,7 +665,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
