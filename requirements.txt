@@ -3,3 +3,4 @@ gunicorn
 requests
 openpyxl
 polymarket-client
+py-clob-client
