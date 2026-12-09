@@ -134,25 +134,21 @@ def query_clob_balance_all_modes():
         for st in (1, 2, 0):
             try:
                 p = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=st)
+                try:
+                    clob_direct.update_balance_allowance(params=p)
+                except Exception:
+                    pass
                 res = clob_direct.get_balance_allowance(params=p)
-                if isinstance(res, dict) and "balance" in res:
-                    raw_b = float(res["balance"])
+                if isinstance(res, dict):
+                    raw_b = float(res.get("balance", 0) or 0)
                     usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
                     diag_bits.append(f"s{st}=${usd:.2f}")
                     if usd > best_usd:
                         best_usd = usd
-            except Exception:
-                continue
-        if not diag_bits:
-            res = clob_direct.get_balance_allowance(
-                params=BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-            )
-            if isinstance(res, dict) and "balance" in res:
-                raw_b = float(res["balance"])
-                best_usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                diag_bits.append(f"def=${best_usd:.2f}")
+            except Exception as e:
+                diag_bits.append(f"s{st}err:{str(e)[:18]}")
     except Exception as e:
-        diag_bits.append(f"err:{str(e)[:30]}")
+        diag_bits.append(f"err:{str(e)[:25]}")
     return best_usd, ",".join(diag_bits) if diag_bits else "0"
 
 
