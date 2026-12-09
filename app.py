@@ -4,7 +4,7 @@ import json
 import time
 import inspect
 import threading
-from datetime import datetime, timezone
+from datetime import datetime, timezone, timedelta
 from io import BytesIO
 
 import requests
@@ -108,6 +108,18 @@ STATE = {
     "vault_locked": False,
     "target_archived_at": "",
     "surplus_usd": 0.00,
+    "deadline_utc": "",
+    "deadline_label": "Not Set",
+    "deadline_plan": {
+        "has_deadline": False,
+        "gap_usd": 200.00,
+        "hours_left": None,
+        "days_left": None,
+        "req_per_day_usd": None,
+        "req_per_hour_usd": None,
+        "urgency": "NO_DEADLINE",
+        "recommended_mode": "SPRINT_COMPOUND",
+    },
     "min_confidence": 0.68,
     "min_ev": 1.00,
     "min_entry_price": 0.05,
@@ -117,7 +129,7 @@ STATE = {
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v12.3...",
+    "diagnostic_note": "Connecting Stark v12.4...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -129,7 +141,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v12.3 live hai! Deposit panel hata diya gaya hai, Withdraw section barkarar hai, aur real-time Available to Withdraw sync active hai."
+            "text": "Boss, Stark v12.4 live hai! Ab aap mujhe deadline bata sakte hain (jaise 'deadline 3 days' ya 'deadline 48 hours') aur main target + time ke hisaab se clear plan banaunga."
         }
     ],
 }
@@ -160,6 +172,130 @@ def push_activity(badge, title, detail, persistent=False):
         else:
             STATE["live_activity_feed"].insert(0, item)
             STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
+
+
+def compute_deadline_plan():
+    now = datetime.now(timezone.utc)
+    tgt = float(STATE.get("target_floor", 200.00) or 200.00)
+    eq = float(STATE.get("total_equity_usd", 0.0) or 0.0)
+    gap = round(max(0.0, tgt - eq), 2)
+
+    dl_str = STATE.get("deadline_utc", "")
+    if not dl_str:
+        plan = {
+            "has_deadline": False,
+            "gap_usd": gap,
+            "hours_left": None,
+            "days_left": None,
+            "req_per_day_usd": None,
+            "req_per_hour_usd": None,
+            "urgency": "ARCHIVED" if gap <= 0 else "NO_DEADLINE",
+            "recommended_mode": STATE.get("ceo_mode", "SPRINT_COMPOUND"),
+        }
+        STATE["deadline_plan"] = plan
+        return plan
+
+    try:
+        dl_dt = datetime.fromisoformat(dl_str)
+        if dl_dt.tzinfo is None:
+            dl_dt = dl_dt.replace(tzinfo=timezone.utc)
+        secs_left = max(0.0, (dl_dt - now).total_seconds())
+        hours_left = round(secs_left / 3600.0, 2)
+        days_left = round(secs_left / 86400.0, 2)
+
+        if gap <= 0:
+            urgency = "TARGET_ACHIEVED"
+            req_day = 0.0
+            req_hr = 0.0
+            rec_mode = "SPRINT_COMPOUND"
+        elif secs_left <= 0:
+            urgency = "DEADLINE_PASSED"
+            req_day = gap
+            req_hr = gap
+            rec_mode = "SPRINT_COMPOUND"
+        else:
+            req_day = round(gap / max(days_left, 0.04), 2)
+            req_hr = round(gap / max(hours_left, 1.0), 2)
+            if hours_left <= 24 or req_day >= 50:
+                urgency = "HIGH_SPRINT"
+                rec_mode = "AGGRESSIVE_SPRINT"
+            elif hours_left <= 72 or req_day >= 20:
+                urgency = "MODERATE_PACE"
+                rec_mode = "AGGRESSIVE_SPRINT"
+            else:
+                urgency = "STEADY_PACE"
+                rec_mode = "SPRINT_COMPOUND"
+
+        plan = {
+            "has_deadline": True,
+            "deadline_utc": dl_dt.strftime("%Y-%m-%d %H:%M UTC"),
+            "gap_usd": gap,
+            "hours_left": hours_left,
+            "days_left": days_left,
+            "req_per_day_usd": req_day,
+            "req_per_hour_usd": req_hr,
+            "urgency": urgency,
+            "recommended_mode": rec_mode,
+        }
+    except Exception:
+        plan = {
+            "has_deadline": False,
+            "gap_usd": gap,
+            "hours_left": None,
+            "days_left": None,
+            "req_per_day_usd": None,
+            "req_per_hour_usd": None,
+            "urgency": "INVALID_DEADLINE",
+            "recommended_mode": STATE.get("ceo_mode", "SPRINT_COMPOUND"),
+        }
+
+    STATE["deadline_plan"] = plan
+    return plan
+
+
+def parse_and_set_deadline(user_msg):
+    low = user_msg.lower()
+    if not any(k in low for k in ("deadline", "time limit", "days", "day", "hours", "hour", "hrs", "hr", "weeks", "week")):
+        return None
+
+    now = datetime.now(timezone.utc)
+
+    # ISO date YYYY-MM-DD
+    iso_m = re.search(r"\b(202\d-\d{2}-\d{2})\b", low)
+    if iso_m:
+        try:
+            dl_dt = datetime.strptime(iso_m.group(1), "%Y-%m-%d").replace(hour=23, minute=59, tzinfo=timezone.utc)
+            STATE["deadline_utc"] = dl_dt.isoformat()
+            STATE["deadline_label"] = dl_dt.strftime("%Y-%m-%d 23:59 UTC")
+            plan = compute_deadline_plan()
+            add_log("CHIEF", f"Deadline set to {STATE['deadline_label']} ({plan['days_left']}d left, need +${plan['req_per_day_usd']}/day).")
+            return f"Deadline set to {STATE['deadline_label']}"
+        except Exception:
+            pass
+
+    # Relative duration: e.g. "3 days", "48 hours", "2 weeks"
+    rel_m = re.search(r"(\d+(?:\.\d+)?)\s*(days?|day|hours?|hrs?|hr|weeks?|week)\b", low)
+    if rel_m:
+        val = float(rel_m.group(1))
+        unit = rel_m.group(2)
+        if unit.startswith("week"):
+            delta = timedelta(weeks=val)
+            lbl = f"{val:g} week(s)"
+        elif unit.startswith("day"):
+            delta = timedelta(days=val)
+            lbl = f"{val:g} day(s)"
+        else:
+            delta = timedelta(hours=val)
+            lbl = f"{val:g} hour(s)"
+
+        dl_dt = now + delta
+        STATE["deadline_utc"] = dl_dt.isoformat()
+        STATE["deadline_label"] = f"{lbl} ({dl_dt.strftime('%m-%d %H:%M UTC')})"
+        plan = compute_deadline_plan()
+        add_log("CHIEF", f"Deadline set: {STATE['deadline_label']} | Gap: ${plan['gap_usd']:.2f} | Need ~${plan['req_per_day_usd']}/day.")
+        return f"Deadline set to {STATE['deadline_label']}"
+
+    return None
 
 
 def get_signer_address():
@@ -467,6 +603,7 @@ def update_target_archive_status(total_equity_usd):
         STATE["surplus_usd"] = round(max(0.0, total_equity_usd - tgt), 2)
     else:
         STATE["surplus_usd"] = 0.0
+    compute_deadline_plan()
 
 
 def sync_stark7200_portfolio():
@@ -600,20 +737,19 @@ def sync_stark7200_portfolio():
         raw_live_cash = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
         cash_source = "DepositLedger"
 
-    # Real-time Available to Withdraw: free cash minus any unreflected open order lock
     if raw_live_cash > 0:
         avail_withdraw = round(max(0.0, raw_live_cash - (locked_orders_val if cash_source == "LiveAPI" else 0.0)), 2)
     else:
         avail_withdraw = 0.0
 
     total_eq = round(raw_live_cash + positions_val, 2)
-    update_target_archive_status(total_eq)
-
     STATE["treasury_pusd"] = round(raw_live_cash, 2)
     STATE["available_to_withdraw_usd"] = avail_withdraw
     STATE["locked_orders_usd"] = round(locked_orders_val, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = total_eq
+    update_target_archive_status(total_eq)
+
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
     STATE["last_sync_utc"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
@@ -621,9 +757,11 @@ def sync_stark7200_portfolio():
     hc = STATE.get("health_check", {})
     hc_tag = "HC:OK" if hc.get("ok") else f"HC:WARN({';'.join(hc.get('errors', []))[:55]})"
     tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${max(0.0, round(STATE['target_floor'] - total_eq, 2)):.2f}"
+    dl_plan = STATE.get("deadline_plan", {})
+    dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "DL:NONE"
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
-        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}) | "
+        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}) | "
         f"AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
     )
 
@@ -842,14 +980,14 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
-def call_gemini_brain(system_prompt, contents, max_tokens=300):
+def call_gemini_brain(system_prompt, contents, max_tokens=360):
     if not GEMINI_API_KEY:
         return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
     last_err = ""
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.5, "maxOutputTokens": max_tokens},
+        "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
     }
     for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         try:
@@ -872,17 +1010,23 @@ def ask_chief_ceo_brain(user_msg):
     nums = re.findall(r"\d+(?:\.\d+)?", cmd)
     action_notes = []
 
+    dl_note = parse_and_set_deadline(user_msg)
+    if dl_note:
+        action_notes.append(dl_note)
+
     if "target" in cmd and nums:
         new_t = float(nums[0])
         STATE["target_floor"] = new_t
         update_target_archive_status(STATE.get("total_equity_usd", 0.0))
         action_notes.append(f"Target Floor updated to ${new_t:.2f}")
+
     if "aggressive" in cmd or "sprint" in cmd:
         STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
         action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
     elif "conservative" in cmd or "safe mode" in cmd:
         STATE["ceo_mode"] = "SPRINT_COMPOUND"
         action_notes.append("CEO Mode set to SPRINT_COMPOUND")
+
     if "pause" in cmd or "trading band" in cmd:
         STATE["status"] = "PAUSED"
         action_notes.append("System status set to PAUSED")
@@ -890,12 +1034,13 @@ def ask_chief_ceo_brain(user_msg):
         STATE["status"] = "ACTIVE"
         action_notes.append("System status set to ACTIVE")
 
+    plan = compute_deadline_plan()
+
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
         "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"]},
-        "health_check": STATE["health_check"],
         "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
@@ -903,6 +1048,8 @@ def ask_chief_ceo_brain(user_msg):
         "target_floor_usd": STATE["target_floor"],
         "target_archived": STATE["vault_locked"],
         "surplus_usd": STATE["surplus_usd"],
+        "deadline_label": STATE["deadline_label"],
+        "deadline_plan": plan,
         "active_positions": STATE["active_positions"],
         "order_alerts": STATE["order_alerts"][:6],
         "closed_trades": STATE["closed_trades"][:5],
@@ -911,7 +1058,8 @@ def ask_chief_ceo_brain(user_msg):
 
     system_prompt = (
         "You are CHIEF, the autonomous AI CEO of Stark Weather Hedge Fund on Polymarket. "
-        "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`."
+        "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`. "
+        "Whenever a deadline or target is set or asked about, give a clear time-bound action plan showing: time left, dollar gap to target, required daily/hourly pace, mode/risk posture, and asymmetric 3x-10x+ Post-Only execution."
     )
 
     history = []
@@ -924,7 +1072,7 @@ def ask_chief_ceo_brain(user_msg):
             "parts": [{"text": f"LIVE_TELEMETRY:\n{json.dumps(live_context)}\n\nBOSS_MESSAGE: {user_msg}"}],
         }
     )
-    return call_gemini_brain(system_prompt, history, max_tokens=300)
+    return call_gemini_brain(system_prompt, history, max_tokens=360)
 
 
 def agent_scan_weather_markets():
@@ -1049,7 +1197,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v12.3 (Real-Time Withdraw Balance + Withdraw-Only Desk) booting...")
+    add_log("CHIEF", "Stark v12.4 (Deadline Planner + Real-Time Withdraw Balance) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1205,7 +1353,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v12.3 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v12.4 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -1271,7 +1419,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.3</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -1284,7 +1432,7 @@ DASHBOARD_HTML = """
     <div class="kpi"><small>AVAILABLE TO WITHDRAW (LIVE)</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
     <div class="kpi"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small>SAVED RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
+    <div class="kpi"><small id="deadlineLbl">DEADLINE PACE</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Not Set</strong></div>
   </div>
 
   <div class="main-grid">
@@ -1384,7 +1532,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="CHIEF CEO se baat karein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="e.g. deadline 3 days, target 200 plan do..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -1479,9 +1627,16 @@ async function refresh() {
   document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} (Trades $${d.portfolio_value_usd.toFixed(2)})`;
   document.getElementById('targetLbl').innerText = d.vault_locked ? 'TARGET ARCHIVED (LOCKED)' : 'OWNER TARGET FLOOR';
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2) + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
-  const minConfPct = Math.round((d.min_confidence || 0.68) * 100);
-  const maxEntry = (d.max_entry_price || 0.42).toFixed(2);
-  document.getElementById('riskRules').innerText = `Conf >=${minConfPct}% | Max $${maxEntry}`;
+
+  const dl = d.deadline_plan || {};
+  if (dl.has_deadline) {
+    document.getElementById('deadlineLbl').innerText = `DEADLINE (${dl.hours_left}h LEFT)`;
+    document.getElementById('deadlinePace').innerText = `+$${(dl.req_per_day_usd || 0).toFixed(2)}/d (Gap $${(dl.gap_usd || 0).toFixed(2)})`;
+  } else {
+    document.getElementById('deadlineLbl').innerText = 'DEADLINE PACE';
+    document.getElementById('deadlinePace').innerText = `Not Set (Gap $${(dl.gap_usd || 0).toFixed(2)})`;
+  }
+
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
   highlightAgentVisual(d.active_agent);
 
@@ -1582,6 +1737,7 @@ def index():
 
 @app.route("/api/state")
 def get_state():
+    compute_deadline_plan()
     return jsonify(STATE)
 
 
