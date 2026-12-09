@@ -126,7 +126,7 @@ def get_signer_address():
 
 def query_clob_balance_all_modes():
     if clob_direct is None:
-        return 0.0, "no_client"
+        return 0.0, STATE.get("clob_mode") or "no_client"
     diag_bits = []
     best_usd = 0.0
     try:
@@ -160,19 +160,21 @@ def init_direct_clob():
     global clob_direct, active_sig_type
     get_signer_address()
     if not POLY_PRIVATE_KEY:
+        STATE["clob_mode"] = "missing_key"
         add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
         return
 
     try:
         from py_clob_client.client import ClobClient
-        for st in (1, 2):
+        last_err = ""
+        for st in (1, 2, 0):
             try:
                 client = ClobClient(
                     host="https://clob.polymarket.com",
                     key=POLY_PRIVATE_KEY,
                     chain_id=137,
                     signature_type=st,
-                    funder=PROXY_WALLET,
+                    funder=PROXY_WALLET if st != 0 else None,
                 )
                 creds = client.create_or_derive_api_creds()
                 client.set_api_creds(creds)
@@ -184,8 +186,12 @@ def init_direct_clob():
                 if bal > 0:
                     return
             except Exception as e:
+                last_err = f"s{st}:{str(e)[:45]}"
                 add_log("RISK", f"ClobClient sig={st} err: {str(e)[:80]}")
+        if clob_direct is None:
+            STATE["clob_mode"] = f"err({last_err})" if last_err else "no_client"
     except Exception as e:
+        STATE["clob_mode"] = f"imp_err({str(e)[:40]})"
         add_log("RISK", f"py_clob_client import err: {str(e)[:80]}")
 
 
@@ -359,8 +365,10 @@ def sync_stark7200_portfolio():
     STATE["total_equity_usd"] = round(cash_usd + positions_val, 2)
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
+    signer_short = f"{STATE['signer_wallet'][:8]}.." if STATE.get("signer_wallet") else "none"
     STATE["diagnostic_note"] = (
-        f"Stark7200 | CLOB({clob_diag})=${clob_usd:.2f} | OnChain(USDC.e=${usdc_e:.2f}, USDC=${usdc_nat:.2f}) | "
+        f"Stark7200(sig={signer_short}) | CLOB({clob_diag})=${clob_usd:.2f} | "
+        f"OnChain(USDC.e=${usdc_e:.2f}, USDC=${usdc_nat:.2f}) | "
         f"Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
