@@ -13,9 +13,9 @@ from flask import Flask, jsonify, request, send_file, render_template_string
 
 app = Flask(__name__)
 
-# --- ENVIRONMENT VARIABLES ---
+# --- LOCKED PROXY WALLET & ENVIRONMENT VARIABLES ---
+PROXY_WALLET = "0x21a658a1fd39a2c19353d642db9bc39815505494"
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
-POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
 
@@ -29,10 +29,6 @@ COLLATERAL_CONTRACTS = [
     ("USDC.e", "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"),
     ("USDC", "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"),
 ]
-
-# Polymarket Official Proxy Factories on Polygon
-POLY_SAFE_FACTORY = "0xaacFeEa03eb1561C4e67d661e40682Bd20E3541b"
-POLY_PROXY_FACTORY = "0xaB45c5A4B0c941a2F231C04C3f49182e1A254052"
 
 WEATHER_KEYWORDS = (
     "temperature", "highest temp", "lowest temp", "max temp", "min temp",
@@ -63,10 +59,9 @@ STATE = {
     "min_ev": 0.35,
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
-    "proxy_wallet": POLY_FUNDER,
-    "signer_address": "",
-    "sig_type_used": "auto",
-    "diagnostic_note": "Deriving Polymarket Proxy Wallet from Signer...",
+    "proxy_wallet": PROXY_WALLET,
+    "sig_type_used": 1,
+    "diagnostic_note": "Connecting to Stark7200 (0x21a658a1...5494)...",
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -75,7 +70,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v10.5 online hai! Main aapke Signer se asli Polymarket Safe/Proxy wallet nikal kar balance aur trades sync kar raha hoon."
+            "text": "Boss, Stark AI v10.6 live hai! Stark7200 (0x21a658a1...5494) ka CLOB cash aur live portfolio sync ho raha hai."
         }
     ],
 }
@@ -91,89 +86,6 @@ def add_log(agent, msg):
     STATE["logs"].insert(0, entry)
     STATE["logs"] = STATE["logs"][:120]
     print(entry, flush=True)
-
-
-def get_signer_eoa():
-    if not POLY_PRIVATE_KEY:
-        return ""
-    try:
-        from eth_account import Account
-        pk = POLY_PRIVATE_KEY if POLY_PRIVATE_KEY.startswith("0x") else "0x" + POLY_PRIVATE_KEY
-        addr = Account.from_key(pk).address
-        STATE["signer_address"] = addr
-        return addr
-    except Exception:
-        return ""
-
-
-def derive_polymarket_proxies_onchain(signer_addr):
-    found = []
-    if not signer_addr or not signer_addr.startswith("0x"):
-        return found
-    clean_eoa = signer_addr[2:].lower().zfill(64)
-
-    # 1. Gnosis Safe Proxy: computeProxyAddress(address) -> selector 0x99a2557a
-    # 2. Magic/Poly Proxy: getPolyProxyWalletAddress(address) -> selector 0x714c5398
-    calls = [
-        (POLY_SAFE_FACTORY, "0x99a2557a" + clean_eoa, 2),
-        (POLY_PROXY_FACTORY, "0x714c5398" + clean_eoa, 1),
-    ]
-    for factory, data_hex, sig_t in calls:
-        for rpc in POLYGON_RPCS:
-            try:
-                r = requests.post(
-                    rpc,
-                    json={
-                        "jsonrpc": "2.0",
-                        "method": "eth_call",
-                        "params": [{"to": factory, "data": data_hex}, "latest"],
-                        "id": 1,
-                    },
-                    timeout=5,
-                )
-                if r.status_code == 200 and "result" in r.json():
-                    res_hex = r.json()["result"]
-                    if res_hex and len(res_hex) >= 66:
-                        addr = "0x" + res_hex[-40:]
-                        if addr != "0x0000000000000000000000000000000000000000":
-                            found.append((addr, sig_t))
-                            break
-            except Exception:
-                continue
-    return found
-
-
-def get_candidate_wallets_with_sig():
-    candidates = []
-    seen = set()
-
-    signer_addr = get_signer_eoa()
-    for addr, st in derive_polymarket_proxies_onchain(signer_addr):
-        if addr.lower() not in seen:
-            candidates.append((addr, st))
-            seen.add(addr.lower())
-
-    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
-        if POLY_FUNDER.lower() not in seen:
-            candidates.append((POLY_FUNDER, 2))
-            seen.add(POLY_FUNDER.lower())
-
-    # Check Polymarket Gamma public-profile API for signer & funder
-    for base in list(seen):
-        try:
-            r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={base}", timeout=5)
-            if r.status_code == 200:
-                pdata = r.json()
-                for key in ("proxyWallet", "address"):
-                    p_addr = pdata.get(key)
-                    if isinstance(p_addr, str) and p_addr.startswith("0x") and len(p_addr) == 42:
-                        if p_addr.lower() not in seen:
-                            candidates.append((p_addr, 1))
-                            seen.add(p_addr.lower())
-        except Exception:
-            pass
-
-    return candidates
 
 
 def query_clob_collateral_usd(client_obj):
@@ -216,131 +128,103 @@ def query_clob_collateral_usd(client_obj):
     return 0.0
 
 
-def build_client_for_proxy(proxy_addr, sig_type):
-    from polymarket import SecureClient
-    try:
-        c = SecureClient.create(
-            private_key=POLY_PRIVATE_KEY,
-            wallet=proxy_addr,
-            signature_type=sig_type,
-        )
-        return c
-    except TypeError:
-        c = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=proxy_addr)
-        for sub_name in ("_client", "clob_client", "client"):
-            sub = getattr(c, sub_name, None)
-            if sub and hasattr(sub, "builder"):
-                sub.builder.sig_type = sig_type
-                sub.builder.funder = proxy_addr
-        return c
-
-
-def init_and_sync_best_proxy():
+def init_stark7200_client():
     global public_client, secure_client
     try:
-        from polymarket import PublicClient
+        from polymarket import PublicClient, SecureClient
         if public_client is None:
             public_client = PublicClient()
-    except Exception:
-        pass
+    except Exception as e:
+        add_log("RISK", f"PublicClient err: {str(e)[:80]}")
+        return
 
     if not POLY_PRIVATE_KEY:
         add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
         return
 
-    candidates = get_candidate_wallets_with_sig()
-    if not candidates:
-        add_log("RISK", "No candidate proxy wallets found.")
-        return
-
-    best_wallet = candidates[0][0]
-    best_sig = candidates[0][1]
-    best_cash = 0.0
-    best_pos_val = 0.0
-    best_client = None
-    summary_parts = []
-
-    for addr, sig_t in candidates:
-        # 1. Check on-chain USDC.e + USDC
-        clean_addr = addr[2:].lower().zfill(64)
-        call_data = "0x70a08231" + clean_addr
-        onchain_usd = 0.0
-        for sym, token_addr in COLLATERAL_CONTRACTS:
-            for rpc in POLYGON_RPCS:
-                try:
-                    r = requests.post(
-                        rpc,
-                        json={
-                            "jsonrpc": "2.0",
-                            "method": "eth_call",
-                            "params": [{"to": token_addr, "data": call_data}, "latest"],
-                            "id": 1,
-                        },
-                        timeout=5,
-                    )
-                    if r.status_code == 200 and "result" in r.json():
-                        hex_val = r.json()["result"]
-                        if hex_val and hex_val != "0x":
-                            onchain_usd += int(hex_val, 16) / 1_000_000.0
-                            break
-                except Exception:
-                    continue
-
-        # 2. Check Polymarket Portfolio Value API
-        pos_val = 0.0
+    # Stark7200 uses Magic/Email Proxy (sig_type=1) first, then Browser Proxy (sig_type=2)
+    for st in (1, 2):
         try:
-            v_resp = requests.get(f"https://data-api.polymarket.com/value?user={addr}", timeout=6)
-            if v_resp.status_code == 200 and isinstance(v_resp.json(), list) and v_resp.json():
-                pos_val = float(v_resp.json()[0].get("value", 0))
-        except Exception:
-            pass
-
-        # 3. Check CLOB Collateral Balance
-        c_try = None
-        clob_usd = 0.0
-        try:
-            c_try = build_client_for_proxy(addr, sig_t)
-            clob_usd = query_clob_collateral_usd(c_try)
-        except Exception:
-            pass
-
-        cash_here = max(onchain_usd, clob_usd)
-        summary_parts.append(f"{addr[:8]}..(s{sig_t}):Cash=${cash_here:.2f}/Pos=${pos_val:.2f}")
-
-        if (cash_here + pos_val) > (best_cash + best_pos_val) or best_client is None:
-            best_wallet = addr
-            best_sig = sig_t
-            best_cash = cash_here
-            best_pos_val = pos_val
-            if c_try is not None:
-                best_client = c_try
-
-    if best_client is not None:
-        secure_client = best_client
-    STATE["proxy_wallet"] = best_wallet
-    STATE["sig_type_used"] = best_sig
-    STATE["treasury_pusd"] = round(best_cash, 2)
-    STATE["portfolio_value_usd"] = round(best_pos_val, 2)
-    STATE["balance_synced"] = True
-    STATE["diagnostic_note"] = f"Selected {best_wallet} (sig={best_sig}) | " + " | ".join(summary_parts)
+            c = SecureClient.create(
+                private_key=POLY_PRIVATE_KEY,
+                wallet=PROXY_WALLET,
+                signature_type=st,
+            )
+            clob_b = query_clob_collateral_usd(c)
+            secure_client = c
+            STATE["sig_type_used"] = st
+            add_log("CHIEF", f"Stark7200 Authenticated (sig_type={st}) | CLOB Cash: ${clob_b:.2f}")
+            if clob_b > 0:
+                return
+        except TypeError:
+            try:
+                c = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=PROXY_WALLET)
+                for sub_name in ("_client", "clob_client", "client"):
+                    sub = getattr(c, sub_name, None)
+                    if sub and hasattr(sub, "builder"):
+                        sub.builder.sig_type = st
+                        sub.builder.funder = PROXY_WALLET
+                clob_b = query_clob_collateral_usd(c)
+                secure_client = c
+                STATE["sig_type_used"] = f"patched-{st}"
+                add_log("CHIEF", f"Stark7200 Patched (sig_type={st}) | CLOB Cash: ${clob_b:.2f}")
+                if clob_b > 0:
+                    return
+            except Exception as e2:
+                add_log("RISK", f"Patch err: {str(e2)[:90]}")
+        except Exception as e:
+            add_log("RISK", f"sig_type={st} err: {str(e)[:90]}")
 
 
-def sync_wallet_positions_and_history():
-    proxy_addr = STATE["proxy_wallet"]
-    if not proxy_addr or not proxy_addr.startswith("0x"):
-        return
+def sync_stark7200_portfolio():
+    # 1. On-chain Polygon USDC.e / USDC check
+    clean_addr = PROXY_WALLET[2:].lower().zfill(64)
+    call_data = "0x70a08231" + clean_addr
+    onchain_usd = 0.0
+    for sym, token_addr in COLLATERAL_CONTRACTS:
+        for rpc in POLYGON_RPCS:
+            try:
+                r = requests.post(
+                    rpc,
+                    json={
+                        "jsonrpc": "2.0",
+                        "method": "eth_call",
+                        "params": [{"to": token_addr, "data": call_data}, "latest"],
+                        "id": 1,
+                    },
+                    timeout=5,
+                )
+                if r.status_code == 200 and "result" in r.json():
+                    hex_val = r.json()["result"]
+                    if hex_val and hex_val != "0x":
+                        onchain_usd += int(hex_val, 16) / 1_000_000.0
+                        break
+            except Exception:
+                continue
 
+    # 2. Polymarket CLOB Collateral check
+    clob_usd = query_clob_collateral_usd(secure_client)
+    cash_usd = max(onchain_usd, clob_usd)
+
+    # 3. Polymarket Data API Total Portfolio Value (lowercase address)
+    total_port_val = 0.0
+    try:
+        v_resp = requests.get(f"https://data-api.polymarket.com/value?user={PROXY_WALLET}", timeout=8)
+        if v_resp.status_code == 200 and isinstance(v_resp.json(), list) and v_resp.json():
+            total_port_val = float(v_resp.json()[0].get("value", 0))
+    except Exception:
+        pass
+
+    # 4. Active Open Positions (lowercase address)
     combined_active = []
     seen_tokens = set()
-    pos_value_sum = STATE["portfolio_value_usd"]
-
+    positions_val = 0.0
     try:
         resp = requests.get(
-            f"https://data-api.polymarket.com/positions?user={proxy_addr}&sizeThreshold=0.001",
+            f"https://data-api.polymarket.com/positions?user={PROXY_WALLET}&sizeThreshold=0.001",
             timeout=8,
         )
         if resp.status_code == 200:
-            calc_sum = 0.0
             for item in resp.json():
                 asset_id = str(item.get("asset", ""))
                 size = float(item.get("size", 0))
@@ -352,7 +236,7 @@ def sync_wallet_positions_and_history():
                 stake = round(size * avg_price, 2)
                 cur_val = round(size * cur_price, 2)
                 pnl = round((cur_price - avg_price) * size, 2)
-                calc_sum += cur_val
+                positions_val += cur_val
                 combined_active.append(
                     {
                         "token_id": asset_id,
@@ -367,11 +251,10 @@ def sync_wallet_positions_and_history():
                     }
                 )
                 seen_tokens.add(asset_id)
-            if calc_sum > 0:
-                pos_value_sum = calc_sum
-    except Exception:
-        pass
+    except Exception as e:
+        add_log("RISK", f"Positions fetch err: {str(e)[:80]}")
 
+    # 5. Unfilled Open Limit Orders from CLOB
     if secure_client and hasattr(secure_client, "get_orders"):
         try:
             raw_orders = secure_client.get_orders()
@@ -397,7 +280,7 @@ def sync_wallet_positions_and_history():
                 )
                 if size > 0:
                     locked_val = round(price * size, 2)
-                    pos_value_sum += locked_val
+                    positions_val += locked_val
                     combined_active.append(
                         {
                             "token_id": oid,
@@ -415,13 +298,24 @@ def sync_wallet_positions_and_history():
         except Exception:
             pass
 
-    STATE["active_positions"] = combined_active
-    STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
+    # Derive Free Cash if Polymarket /value reports total equity (Cash + Positions)
+    if cash_usd == 0.0 and total_port_val > positions_val:
+        cash_usd = round(total_port_val - positions_val, 2)
 
+    STATE["treasury_pusd"] = round(cash_usd, 2)
+    STATE["portfolio_value_usd"] = round(positions_val, 2)
+    STATE["active_positions"] = combined_active
+    STATE["balance_synced"] = True
+    STATE["diagnostic_note"] = (
+        f"Stark7200 ({PROXY_WALLET[:10]}.. | sig={STATE['sig_type_used']}) | "
+        f"Free Cash=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total Equity=${max(total_port_val, cash_usd + positions_val):.2f}"
+    )
+
+    # 6. Closed / Trade History
     for ep in ("closed-positions", "activity"):
         try:
             c_resp = requests.get(
-                f"https://data-api.polymarket.com/{ep}?user={proxy_addr}&limit=20", timeout=8
+                f"https://data-api.polymarket.com/{ep}?user={PROXY_WALLET}&limit=20", timeout=8
             )
             if c_resp.status_code == 200:
                 existing_keys = {(t["market"], t["timestamp"]) for t in STATE["closed_trades"]}
@@ -522,7 +416,8 @@ def ask_chief_ceo_brain(user_msg):
     live_context = {
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
-        "proxy_wallet": STATE["proxy_wallet"],
+        "account": "Stark7200",
+        "proxy_wallet": PROXY_WALLET,
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "target_floor_usd": STATE["target_floor"],
@@ -668,18 +563,17 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v10.5 On-Chain Proxy Discovery + CLOB Engine started.")
-    init_and_sync_best_proxy()
-    sync_wallet_positions_and_history()
-    add_log("CHIEF", f"Wallet Sync: {STATE['diagnostic_note']}")
+    add_log("CHIEF", "Stark AI v10.6 (Stark7200 Lowercase Proxy + CLOB Sync) started.")
+    init_stark7200_client()
+    sync_stark7200_portfolio()
+    add_log("CHIEF", f"Portfolio Sync: {STATE['diagnostic_note']}")
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
 
     while True:
         if STATE["status"] == "ACTIVE":
             try:
-                init_and_sync_best_proxy()
-                sync_wallet_positions_and_history()
+                sync_stark7200_portfolio()
 
                 if time.time() - last_weather_sync > 600:
                     agent_update_models_and_metar()
@@ -735,7 +629,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v10.5 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v10.6 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -765,7 +659,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
