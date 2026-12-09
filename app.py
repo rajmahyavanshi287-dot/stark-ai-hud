@@ -37,7 +37,6 @@ POLYGON_RPCS = [
     "https://polygon-rpc.com",
 ]
 
-# Polygon Collateral Contracts: pUSD (CLOB V2), USDC.e, Native USDC
 PUSD_TOKEN = "0xC011a7E12a19f7B1f670d46F03B03f3342E82DFB"
 USDC_E_TOKEN = "0x2791Bca1f2de4661ED88A30C99A7a9449Aa84174"
 USDC_NATIVE_TOKEN = "0x3c499c542cEF5E3811e1192ce70d8cC03d5c3359"
@@ -49,9 +48,9 @@ COLLATERAL_CONTRACTS = [
 ]
 
 EXCHANGE_SPENDERS = [
-    "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",  # CTF Exchange
-    "0xC5d563A36AE78145C45a50134d48A1215220f80a",  # NegRisk CTF Exchange
-    "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",  # NegRisk Adapter
+    "0x4bFb41d5B3570DeFd03C39a9A4D8dE6Bd8B8982E",
+    "0xC5d563A36AE78145C45a50134d48A1215220f80a",
+    "0xd91E80cF2E7be2e162c6513ceD06f1dD0dA35296",
 ]
 
 ERC20_ABI = [
@@ -101,19 +100,25 @@ STATE = {
     "usdc_native_bal": 0.00,
     "clob_bal": 0.00,
     "balance_synced": False,
+    "last_sync_utc": "Never",
     "vault_locked_pusd": 0.00,
     "target_floor": 200.00,
     "vault_locked": False,
-    "min_confidence": 0.70,
-    "min_ev": 1.20,          # Asymmetric 2.2x to 4x+ edge setups
-    "max_entry_price": 0.34, # Low-cost brackets for 3x-4x upside + liquidity rewards
-    "auto_tp_price": 0.72,   # Pre-set Take Profit limit sell
+    "target_archived_at": "",
+    "surplus_usd": 0.00,
+    "min_confidence": 0.68,  # Saved Risk Rule: Conf >= 68%
+    "min_ev": 1.00,          # Covers 3x-4x up to 8x-10x+ asymmetric setups
+    "min_entry_price": 0.05, # Allows 8x-10x+ brackets
+    "max_entry_price": 0.42, # Saved Risk Rule: Max $0.42
+    "auto_tp_price": 0.72,
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v12.0...",
+    "diagnostic_note": "Connecting Stark v12.2...",
+    "order_alerts": [],       # Persistent order cards so scans never erase them
     "live_activity_feed": [],
+    "session_orders": [],     # Immediate local registry of placed limit orders
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -122,7 +127,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v12.0 live hai! Deposit-Wallet (POLY_1271 st=3) flow, Startup Health Check, Post-Only Limit Orders (0% Fee + Rewards), aur 3x-4x Edge Engine active ho gaya hai."
+            "text": "Boss, Stark v12.2 live hai! Risk Rules (Conf >=68% | Max $0.42) saved hain, aur ab har placed order turant table aur activity feed mein locked dikhega."
         }
     ],
 }
@@ -141,12 +146,19 @@ def add_log(agent, msg):
     print(entry, flush=True)
 
 
-def push_activity(badge, title, detail):
+def push_activity(badge, title, detail, persistent=False):
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
-    STATE["live_activity_feed"].insert(
-        0, {"time": ts, "badge": badge, "title": title, "detail": detail}
-    )
-    STATE["live_activity_feed"] = STATE["live_activity_feed"][:35]
+    item = {"time": ts, "badge": badge, "title": title, "detail": detail}
+    if persistent:
+        STATE["order_alerts"].insert(0, item)
+        STATE["order_alerts"] = STATE["order_alerts"][:15]
+    else:
+        # Update top LIVE SCAN card in-place if consecutive scan, so feed stays clean
+        if badge == "LIVE SCAN" and STATE["live_activity_feed"] and STATE["live_activity_feed"][0].get("badge") == "LIVE SCAN":
+            STATE["live_activity_feed"][0] = item
+        else:
+            STATE["live_activity_feed"].insert(0, item)
+            STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
 
 
 def get_signer_address():
@@ -290,7 +302,6 @@ def init_direct_clob():
 
 
 def run_startup_health_check():
-    """Validates wallet mode, funder deployment, collateral balance, allowances & API creds before live trading."""
     report = {
         "ok": False,
         "mode": POLY_EXECUTION_MODE,
@@ -371,7 +382,7 @@ def extract_v2_list(payload):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in ("data", "positions", "items", "results", "trades"):
+        for key in ("data", "positions", "items", "results", "trades", "orders"):
             if isinstance(payload.get(key), list):
                 return payload[key]
     return []
@@ -428,8 +439,37 @@ def fetch_polymarket_cash_fallback(wallet_addr):
     return 0.0
 
 
+def resolve_market_title_by_token(token_id):
+    try:
+        r = requests.get(
+            f"https://gamma-api.polymarket.com/markets?clob_token_ids={token_id}",
+            headers=BROWSER_HEADERS,
+            timeout=5,
+        )
+        if r.status_code == 200:
+            arr = r.json()
+            if isinstance(arr, list) and arr:
+                return str(arr[0].get("question") or arr[0].get("title") or "")[:46]
+    except Exception:
+        pass
+    return ""
+
+
+def update_target_archive_status(total_equity_usd):
+    tgt = float(STATE.get("target_floor", 200.00) or 200.00)
+    if total_equity_usd >= tgt:
+        if not STATE.get("vault_locked"):
+            STATE["target_archived_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+            add_log("CHIEF", f"TARGET ARCHIVED! Equity ${total_equity_usd:.2f} >= Target ${tgt:.2f}. Vault locked & surplus compounding ON.")
+        STATE["vault_locked"] = True
+        STATE["vault_locked_pusd"] = round(max(STATE.get("vault_locked_pusd", 0.0), tgt), 2)
+        STATE["surplus_usd"] = round(max(0.0, total_equity_usd - tgt), 2)
+    else:
+        STATE["surplus_usd"] = 0.0
+
+
 def sync_stark7200_portfolio():
-    signer_addr = get_signer_address()
+    get_signer_address()
     track_wallet = PROXY_WALLET
 
     clob_usd, _ = query_clob_balance_all_modes()
@@ -448,6 +488,8 @@ def sync_stark7200_portfolio():
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
+
+    # 1. Filled Open Positions from Data API
     try:
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
@@ -502,38 +544,54 @@ def sync_stark7200_portfolio():
     except Exception as e:
         add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
+    # 2. Live Resting Limit Orders from CLOB API
     if clob_direct is not None:
         try:
-            open_orders = clob_direct.get_orders()
-            if isinstance(open_orders, dict):
-                open_orders = open_orders.get("data", [])
-            if isinstance(open_orders, list):
-                for o in open_orders:
-                    oid = str(o.get("asset_id", ""))
-                    if not oid or oid in seen_tokens:
-                        continue
-                    price = float(o.get("price", 0))
-                    size = float(o.get("original_size", 0))
-                    if size > 0:
-                        locked_val = round(price * size, 2)
-                        positions_val += locked_val
-                        combined_active.append(
-                            {
-                                "token_id": oid,
-                                "status_tag": "OPEN LIMIT",
-                                "market": f"Limit Order ({oid[:10]}...)",
-                                "shares": round(size, 1),
-                                "entry_price": round(price, 2),
-                                "current_price": round(price, 2),
-                                "stake": locked_val,
-                                "value": locked_val,
-                                "target": STATE["auto_tp_price"],
-                                "unrealized_pnl": 0.0,
-                            }
-                        )
-                        seen_tokens.add(oid)
+            raw_orders = clob_direct.get_orders()
+            open_orders = extract_v2_list(raw_orders)
+            for o in open_orders:
+                status_o = str(o.get("status", "LIVE")).upper()
+                if status_o in ("CANCELED", "CANCELLED", "MATCHED", "FILLED"):
+                    continue
+                oid = str(o.get("asset_id") or o.get("token_id") or "")
+                if not oid or oid in seen_tokens:
+                    continue
+                price = float(o.get("price", 0) or 0)
+                orig_size = float(o.get("original_size") or o.get("size") or 0)
+                matched_size = float(o.get("size_matched") or 0)
+                rem_size = max(0.0, orig_size - matched_size) if orig_size > 0 else 0.0
+                if rem_size > 0:
+                    locked_val = round(price * rem_size, 2)
+                    positions_val += locked_val
+                    known_title = next(
+                        (s["market"] for s in STATE["session_orders"] if s["token_id"] == oid), ""
+                    ) or resolve_market_title_by_token(oid) or f"Limit Order ({oid[:10]}...)"
+                    combined_active.append(
+                        {
+                            "token_id": oid,
+                            "status_tag": "OPEN LIMIT",
+                            "market": known_title,
+                            "shares": round(rem_size, 1),
+                            "entry_price": round(price, 2),
+                            "current_price": round(price, 2),
+                            "stake": locked_val,
+                            "value": locked_val,
+                            "target": STATE["auto_tp_price"],
+                            "unrealized_pnl": 0.0,
+                        }
+                    )
+                    seen_tokens.add(oid)
         except Exception:
             pass
+
+    # 3. Merge Session Orders so newly placed orders appear immediately in the table
+    for so in STATE["session_orders"]:
+        tid = so.get("token_id", "")
+        if tid and tid not in seen_tokens:
+            val = round(float(so.get("value", 0)), 2)
+            positions_val += val
+            combined_active.append(so)
+            seen_tokens.add(tid)
 
     cash_usd = max(clob_usd, onchain_usd, api_cash)
     cash_source = "LiveAPI"
@@ -541,18 +599,23 @@ def sync_stark7200_portfolio():
         cash_usd = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
         cash_source = "DepositLedger"
 
+    total_eq = round(cash_usd + positions_val, 2)
+    update_target_archive_status(total_eq)
+
     STATE["treasury_pusd"] = round(cash_usd, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
-    STATE["total_equity_usd"] = round(cash_usd + positions_val, 2)
+    STATE["total_equity_usd"] = total_eq
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
+    STATE["last_sync_utc"] = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
 
     hc = STATE.get("health_check", {})
     hc_tag = "HC:OK" if hc.get("ok") else f"HC:WARN({';'.join(hc.get('errors', []))[:55]})"
+    tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${max(0.0, round(STATE['target_floor'] - total_eq, 2)):.2f}"
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
-        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}) | "
-        f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
+        f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}) | "
+        f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
     )
 
     try:
@@ -722,7 +785,7 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         tx_hash = w3.eth.send_raw_transaction(signed_tx.raw_transaction)
         tx_hex = tx_hash.hex()
         add_log("FILLS", f"METAMASK WITHDRAWAL SENT: ${amount_usd:.2f} {token_choice} -> {to_address[:10]}.. | Tx: {tx_hex[:16]}..")
-        push_activity("WITHDRAW", f"Sent ${amount_usd:.2f} {token_choice} to MetaMask", f"To: {to_address} | Tx: {tx_hex}")
+        push_activity("WITHDRAW", f"Sent ${amount_usd:.2f} {token_choice} to MetaMask", f"To: {to_address} | Tx: {tx_hex}", persistent=True)
         return True, f"https://polygonscan.com/tx/{tx_hex}"
     except Exception as e:
         err_msg = str(e)
@@ -731,7 +794,6 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
 
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, post_only=True):
-    """Places resting Post-Only GTC limit orders for 0% maker fee, daily liquidity rewards & airdrop volume."""
     if clob_direct is None:
         raise RuntimeError("Deposit CLOB client not initialized")
 
@@ -797,6 +859,7 @@ def ask_chief_ceo_brain(user_msg):
     if "target" in cmd and nums:
         new_t = float(nums[0])
         STATE["target_floor"] = new_t
+        update_target_archive_status(STATE.get("total_equity_usd", 0.0))
         action_notes.append(f"Target Floor updated to ${new_t:.2f}")
     if "aggressive" in cmd or "sprint" in cmd:
         STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
@@ -815,15 +878,18 @@ def ask_chief_ceo_brain(user_msg):
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
+        "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"]},
         "health_check": STATE["health_check"],
         "deposit_wallet": PROXY_WALLET,
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "total_equity_usd": STATE["total_equity_usd"],
         "target_floor_usd": STATE["target_floor"],
+        "target_archived": STATE["vault_locked"],
+        "surplus_usd": STATE["surplus_usd"],
         "active_positions": STATE["active_positions"],
+        "order_alerts": STATE["order_alerts"][:6],
         "closed_trades": STATE["closed_trades"][:5],
-        "recent_activity": STATE["live_activity_feed"][:6],
         "actions_executed_just_now": action_notes,
     }
 
@@ -846,7 +912,7 @@ def ask_chief_ceo_brain(user_msg):
 
 
 def agent_scan_weather_markets():
-    add_log("SCAN", "Crawling Polymarket Gamma API for asymmetric 3x-4x weather brackets...")
+    add_log("SCAN", "Crawling Polymarket Gamma API for 3x-10x+ weather opportunities...")
     markets = []
     seen_ids = set()
     urls = [
@@ -920,7 +986,7 @@ def agent_update_models_and_metar():
 
 
 def evaluate_weather_edge(question, yes_price):
-    add_log("MODELS", f"Checking 3-model consensus for: {question[:36]}...")
+    add_log("MODELS", f"Evaluating consensus & multiple for: {question[:36]}...")
     q_low = question.lower()
     base_conf = 0.72
     matched_city = "Global"
@@ -929,13 +995,16 @@ def evaluate_weather_edge(question, yes_price):
             base_conf = info["confidence"]
             matched_city = city_key.title()
             break
-    # Potential multiple on $1 payout (e.g. $0.20 entry -> 5.0x payout, EV = prob/price - 1)
-    ev = round((base_conf / max(yes_price, 0.01)) - 1.0, 2)
-    return matched_city, base_conf, ev
+    payout_mult = 1.0 / max(yes_price, 0.01)
+    boost = 0.03 if payout_mult >= 6.0 else 0.0
+    adj_conf = min(0.95, round(base_conf + boost, 2))
+    ev = round((adj_conf / max(yes_price, 0.01)) - 1.0, 2)
+    return matched_city, adj_conf, ev
 
 
 def agent_risk_and_size(yes_price, ai_conf, ev):
-    add_log("RISK", f"Checking EV +{ev}x (3x-4x filter) & Conf {int(ai_conf*100)}%...")
+    payout_mult = round(1.0 / max(yes_price, 0.01), 1)
+    add_log("RISK", f"Checking {payout_mult}x | EV +{ev}x | Conf {int(ai_conf*100)}% (Rules: >=68%, Max $0.42)...")
     if ai_conf < STATE["min_confidence"]:
         return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
     if ev < STATE["min_ev"]:
@@ -944,17 +1013,16 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     add_log("SIZE", "Calculating Vault-Lock + Kelly compound stake...")
     bal = STATE["treasury_pusd"]
     tgt = STATE["target_floor"]
-    if bal >= tgt:
-        STATE["vault_locked"] = True
+    update_target_archive_status(STATE.get("total_equity_usd", bal))
 
     min_order_cost = round(5.0 * yes_price, 2)
     if STATE["vault_locked"]:
-        surplus = round(max(0.0, bal - tgt), 2)
+        surplus = round(max(0.0, STATE.get("total_equity_usd", bal) - tgt), 2)
         if surplus < 0.50:
-            return False, 0.0, "Vault-Lock active: surplus < $0.50"
+            return False, 0.0, "Target archived & Vault-Lock active: surplus < $0.50"
         stake = min(15.0, round(surplus * 0.35, 2))
     else:
-        pct = 0.25 if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15
+        pct = (0.15 if payout_mult >= 7.0 else 0.25) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.15
         stake = max(min_order_cost, round(bal * pct, 2))
         stake = min(stake, round(bal * 0.85, 2), 6.0)
 
@@ -965,7 +1033,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v12.0 (Deposit Wallet POLY_1271 + Post-Only Limit Engine) booting...")
+    add_log("CHIEF", "Stark v12.2 (Conf>=68% Max $0.42 + Instant Table & Persistent Orders) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -980,7 +1048,7 @@ def stark_ai_worker():
     sync_stark7200_portfolio()
     push_activity(
         "WALLET SYNC",
-        f"Stark Connected | Cash: ${STATE['treasury_pusd']:.2f} | Positions: ${STATE['portfolio_value_usd']:.2f}",
+        f"Stark Connected | Cash: ${STATE['treasury_pusd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -1002,7 +1070,7 @@ def stark_ai_worker():
                     last_weather_sync = time.time()
 
                 weather_markets = agent_scan_weather_markets()
-                in_band_list = []
+                candidates = []
                 placed_order = False
 
                 for m in weather_markets:
@@ -1016,64 +1084,104 @@ def stark_ai_worker():
                     token_yes = tokens[0]
                     yes_price = round(float(prices[0]), 2)
 
-                    # Target 3x-4x+ asymmetric setups ($0.08 to $0.34 brackets)
-                    if 0.08 <= yes_price <= STATE["max_entry_price"]:
+                    if STATE["min_entry_price"] <= yes_price <= STATE["max_entry_price"]:
                         city_tag, ai_conf, ev = evaluate_weather_edge(question, yes_price)
                         payout_mult = round(1.0 / max(yes_price, 0.01), 1)
-                        in_band_list.append(f"{question[:28]}.. @${yes_price:.2f} ({payout_mult}x | EV+{ev}x)")
+                        score = round(ev * ai_conf, 3)
+                        candidates.append(
+                            {
+                                "score": score,
+                                "token_yes": token_yes,
+                                "yes_price": yes_price,
+                                "payout_mult": payout_mult,
+                                "city_tag": city_tag,
+                                "ai_conf": ai_conf,
+                                "ev": ev,
+                                "question": question,
+                            }
+                        )
 
-                        if (
-                            not placed_order
-                            and clob_direct is not None
-                            and STATE["live_trading_active"]
-                            and token_yes not in bought_tokens
-                            and len(STATE["active_positions"]) < 5
-                            and STATE["treasury_pusd"] >= 0.50
-                        ):
-                            approved, stake, reason = agent_risk_and_size(yes_price, ai_conf, ev)
-                            if not approved:
-                                continue
-                            shares = max(5.0, round(stake / yes_price, 2))
-                            # Place resting Post-Only limit bid 1 tick below/at quote for 0% fee & liquidity rewards
-                            limit_bid = max(0.05, round(yes_price - 0.01, 2)) if yes_price > 0.10 else yes_price
-                            add_log(
-                                "FILLS",
-                                f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({payout_mult}x upside) | {city_tag} | {question[:30]}",
-                            )
-                            res = send_polymarket_limit_order(token_yes, "BUY", limit_bid, shares, post_only=True)
-                            bought_tokens.add(token_yes)
-                            placed_order = True
-                            push_activity(
-                                "LIMIT ORDER PLACED",
-                                f"BUY {shares} @ ${limit_bid:.2f} ({payout_mult}x | {city_tag})",
-                                f"{question} | Resp: {str(res)[:65]}",
-                            )
-                            add_log("FILLS", f"LIMIT ORDER PLACED: {str(res)[:70]}")
+                candidates.sort(key=lambda x: x["score"], reverse=True)
+                in_band_list = [
+                    f"{c['question'][:26]}.. @${c['yes_price']:.2f} ({c['payout_mult']}x | EV+{c['ev']}x)"
+                    for c in candidates
+                ]
 
-                if not placed_order:
-                    sample_txt = ", ".join(in_band_list[:2]) if in_band_list else "No weather brackets in $0.08-$0.34 (3x-4x) band right now"
-                    if not STATE["live_trading_active"]:
-                        hc_errs = "; ".join(STATE["health_check"].get("errors", []))
-                        status_reason = f"Found {len(in_band_list)} 3x-4x setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
-                    elif STATE["treasury_pusd"] < 0.50:
-                        status_reason = f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
-                    else:
-                        status_reason = f"Found {len(in_band_list)} 3x-4x qualifying setups"
+                for c in candidates:
+                    if (
+                        not placed_order
+                        and clob_direct is not None
+                        and STATE["live_trading_active"]
+                        and c["token_yes"] not in bought_tokens
+                        and len(STATE["active_positions"]) < 6
+                        and STATE["treasury_pusd"] >= 0.50
+                    ):
+                        approved, stake, reason = agent_risk_and_size(c["yes_price"], c["ai_conf"], c["ev"])
+                        if not approved:
+                            continue
+                        shares = max(5.0, round(stake / c["yes_price"], 2))
+                        limit_bid = max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"]
+                        order_val = round(shares * limit_bid, 2)
+                        add_log(
+                            "FILLS",
+                            f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
+                        )
+                        res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
+                        bought_tokens.add(c["token_yes"])
+                        placed_order = True
 
-                    push_activity(
-                        "LIVE SCAN",
-                        f"Scanned {len(weather_markets)} weather markets | {status_reason}",
-                        sample_txt,
-                    )
+                        # Record immediately so table & activity card stay visible
+                        STATE["session_orders"].insert(
+                            0,
+                            {
+                                "token_id": c["token_yes"],
+                                "status_tag": "OPEN LIMIT",
+                                "market": f"{c['question'][:40]} (YES)",
+                                "shares": round(shares, 1),
+                                "entry_price": round(limit_bid, 2),
+                                "current_price": round(limit_bid, 2),
+                                "stake": order_val,
+                                "value": order_val,
+                                "target": STATE["auto_tp_price"],
+                                "unrealized_pnl": 0.0,
+                            },
+                        )
 
+                        push_activity(
+                            "LIMIT ORDER PLACED",
+                            f"BUY {shares} shares @ ${limit_bid:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
+                            f"{c['question']} | Resp: {str(res)[:65]}",
+                            persistent=True,
+                        )
+                        add_log("FILLS", f"LIMIT ORDER PLACED: {str(res)[:70]}")
+                        sync_stark7200_portfolio()
+                        break
+
+                sample_txt = ", ".join(in_band_list[:2]) if in_band_list else "No weather brackets in $0.05-$0.42 band right now"
+                if not STATE["live_trading_active"]:
+                    hc_errs = "; ".join(STATE["health_check"].get("errors", []))
+                    status_reason = f"Found {len(in_band_list)} setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
+                elif STATE["treasury_pusd"] < 0.50:
+                    status_reason = f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
+                else:
+                    status_reason = f"Found {len(in_band_list)} setups ($0.05-$0.42)"
+
+                push_activity(
+                    "LIVE SCAN",
+                    f"Scanned {len(weather_markets)} weather markets | {status_reason}",
+                    sample_txt,
+                    persistent=False,
+                )
+
+                tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f}"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} weather ({len(in_band_list)} 3x-4x) | Cash: ${STATE['treasury_pusd']:.2f} | Trades: ${STATE['portfolio_value_usd']:.2f}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups) | Target: {tgt_state} | Cash: ${STATE['treasury_pusd']:.2f}",
                 )
             except Exception as e:
                 err_str = str(e)
                 add_log("RISK", f"Order/Cycle err: {err_str[:140]}")
-                push_activity("ORDER ERR", "CLOB Order Response", err_str[:140])
+                push_activity("ORDER ERR", "CLOB Order Response", err_str[:140], persistent=True)
 
         time.sleep(25)
 
@@ -1082,7 +1190,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v12.0 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v12.2 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -1121,8 +1229,9 @@ DASHBOARD_HTML = """
     .addr-pill { background:#030712; border:1px dashed #fb923c; color:#fde68a; padding:7px; border-radius:4px; font-size:11px; word-break:break-all; margin:6px 0; }
     .w-input { width:100%; box-sizing:border-box; background:#030712; border:1px solid #334155; color:#f8fafc; padding:7px; border-radius:4px; font-family:inherit; font-size:11.5px; margin-bottom:7px; }
 
-    .act-list { max-height:175px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
+    .act-list { max-height:195px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
     .act-item { background:#060e1f; border:1px solid #1e293b; border-left:3px solid #34d399; padding:6px 8px; border-radius:4px; font-size:11px; }
+    .act-item.order-pin { border-left:3px solid #f59e0b; background:#0c162c; }
     .act-item small { color:#64748b; display:block; font-size:10px; }
 
     @keyframes dashFlow { to { stroke-dashoffset: -24; } }
@@ -1149,7 +1258,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -1161,8 +1270,8 @@ DASHBOARD_HTML = """
   <div class="kpis">
     <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing...</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#34d399;">$0.00</strong></div>
-    <div class="kpi"><small>OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small>3X-4X EDGE & REWARD RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Post-Only | Max $0.34</strong></div>
+    <div class="kpi"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
+    <div class="kpi"><small>SAVED RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
   </div>
 
   <div class="main-grid">
@@ -1381,20 +1490,32 @@ async function refresh() {
   }
   document.getElementById('status').innerText = d.live_trading_active ? 'LIVE TRADING' : d.status;
   document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
+  const eqVal = (d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd));
   document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
-  document.getElementById('totalEquity').innerText = `$${(d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd)).toFixed(2)}`;
-  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
+  document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)}`;
+  document.getElementById('targetLbl').innerText = d.vault_locked ? 'TARGET ARCHIVED (LOCKED)' : 'OWNER TARGET FLOOR';
+  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2) + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
+  const minConfPct = Math.round((d.min_confidence || 0.68) * 100);
+  const maxEntry = (d.max_entry_price || 0.42).toFixed(2);
+  document.getElementById('riskRules').innerText = `Conf >=${minConfPct}% | Max $${maxEntry}`;
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
   highlightAgentVisual(d.active_agent);
 
   const af = document.getElementById('activityFeed');
-  if (d.live_activity_feed && d.live_activity_feed.length) {
-    af.innerHTML = d.live_activity_feed.map(item => `
-      <div class="act-item">
-        <small>${item.time} • <strong>${item.badge}</strong></small>
-        <strong>${item.title}</strong>
-        <div style="color:#94a3b8; font-size:10.5px;">${item.detail}</div>
-      </div>`).join('');
+  const pinnedHtml = (d.order_alerts || []).map(item => `
+    <div class="act-item order-pin">
+      <small>${item.time} • <strong>📌 ${item.badge}</strong></small>
+      <strong>${item.title}</strong>
+      <div style="color:#fde68a; font-size:10.5px;">${item.detail}</div>
+    </div>`).join('');
+  const normalHtml = (d.live_activity_feed || []).map(item => `
+    <div class="act-item">
+      <small>${item.time} • <strong>${item.badge}</strong></small>
+      <strong>${item.title}</strong>
+      <div style="color:#94a3b8; font-size:10.5px;">${item.detail}</div>
+    </div>`).join('');
+  if (pinnedHtml || normalHtml) {
+    af.innerHTML = pinnedHtml + normalHtml;
   }
 
   document.getElementById('openCount').innerText = d.active_positions.length;
@@ -1411,7 +1532,7 @@ async function refresh() {
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
       <td class="num">$${p.target.toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for 3x-4x Post-Only limit entries...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying Post-Only limit entries...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
