@@ -86,7 +86,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v11.4 live hai! CLOB V2 SDK (order version 2) active ho gaya hai — ab live weather trades execute honge."
+            "text": "Boss, Stark v11.5 live hai! Deposit wallet flow (signature_type=3) fallback active ho gaya hai."
         }
     ],
 }
@@ -137,6 +137,23 @@ def load_clob_sdk():
         return "v1", ClobClient, OrderArgs, OrderType, BalanceAllowanceParams, AssetType
 
 
+def build_clob_client_for_sig(sig_type):
+    _, ClobClient, _, _, _, _ = load_clob_sdk()
+    client = ClobClient(
+        host="https://clob.polymarket.com",
+        key=POLY_PRIVATE_KEY,
+        chain_id=137,
+        signature_type=sig_type,
+        funder=PROXY_WALLET if sig_type != 0 else None,
+    )
+    if hasattr(client, "create_or_derive_api_key"):
+        creds = client.create_or_derive_api_key()
+    else:
+        creds = client.create_or_derive_api_creds()
+    client.set_api_creds(creds)
+    return client
+
+
 def query_clob_balance_all_modes():
     if clob_direct is None:
         return 0.0, STATE.get("clob_mode") or "no_client"
@@ -174,23 +191,12 @@ def init_direct_clob():
         return
 
     try:
-        sdk_ver, ClobClient, _, _, _, _ = load_clob_sdk()
+        sdk_ver, _, _, _, _, _ = load_clob_sdk()
         clob_sdk_ver = sdk_ver
         last_err = ""
         for st in (1, 3, 2, 0):
             try:
-                client = ClobClient(
-                    host="https://clob.polymarket.com",
-                    key=POLY_PRIVATE_KEY,
-                    chain_id=137,
-                    signature_type=st,
-                    funder=PROXY_WALLET if st != 0 else None,
-                )
-                if hasattr(client, "create_or_derive_api_key"):
-                    creds = client.create_or_derive_api_key()
-                else:
-                    creds = client.create_or_derive_api_creds()
-                client.set_api_creds(creds)
+                client = build_clob_client_for_sig(st)
                 clob_direct = client
                 active_sig_type = st
                 STATE["clob_mode"] = f"clob-{sdk_ver}-sig{st}"
@@ -267,22 +273,18 @@ def fetch_polymarket_cash_fallback(wallet_addr):
 
 
 def sync_stark7200_portfolio():
-    # 1. CLOB Collateral Cash
-    clob_usd, clob_diag = query_clob_balance_all_modes()
+    clob_usd, _ = query_clob_balance_all_modes()
 
-    # 2. On-chain Polygon USDC.e & Native USDC on Proxy Wallet
     usdc_e = read_erc20_balance(PROXY_WALLET, COLLATERAL_CONTRACTS[0][1])
     usdc_nat = read_erc20_balance(PROXY_WALLET, COLLATERAL_CONTRACTS[1][1])
     onchain_usd = usdc_e + usdc_nat
 
-    # 3. Public API cash fallback
     api_cash = fetch_polymarket_cash_fallback(PROXY_WALLET) if max(clob_usd, onchain_usd) == 0 else 0.0
 
     STATE["usdc_e_bal"] = round(usdc_e, 2)
     STATE["usdc_native_bal"] = round(usdc_nat, 2)
     STATE["clob_bal"] = round(clob_usd, 2)
 
-    # 4. Polymarket Data API v2 Open Positions (Lowercase address)
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
@@ -340,7 +342,6 @@ def sync_stark7200_portfolio():
     except Exception as e:
         add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
-    # 5. Open Limit Orders from CLOB
     if clob_direct is not None:
         try:
             open_orders = clob_direct.get_orders()
@@ -389,7 +390,6 @@ def sync_stark7200_portfolio():
         f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
-    # 6. Clean Deduplicated Closed Positions
     try:
         c_resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET.lower()}&status=CLOSED",
@@ -565,23 +565,40 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, err_msg[:140]
 
 
+def _post_order_with_client(client, asset_id, side_str, price_float, size_float):
+    _, _, OrderArgs, OrderType, _, _ = load_clob_sdk()
+    try:
+        from py_clob_client_v2.order_builder.constants import BUY, SELL
+    except Exception:
+        from py_clob_client.order_builder.constants import BUY, SELL
+    side_const = BUY if side_str.upper() == "BUY" else SELL
+    order_args = OrderArgs(
+        price=round(price_float, 2),
+        size=round(size_float, 2),
+        side=side_const,
+        token_id=asset_id,
+    )
+    signed = client.create_order(order_args)
+    return client.post_order(signed, OrderType.GTC)
+
+
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
-    if clob_direct is not None:
-        _, _, OrderArgs, OrderType, _, _ = load_clob_sdk()
-        try:
-            from py_clob_client_v2.order_builder.constants import BUY, SELL
-        except Exception:
-            from py_clob_client.order_builder.constants import BUY, SELL
-        side_const = BUY if side_str.upper() == "BUY" else SELL
-        order_args = OrderArgs(
-            price=round(price_float, 2),
-            size=round(size_float, 2),
-            side=side_const,
-            token_id=asset_id,
-        )
-        signed = clob_direct.create_order(order_args)
-        return clob_direct.post_order(signed, OrderType.GTC)
-    raise RuntimeError("Direct CLOB client not initialized")
+    global clob_direct, active_sig_type
+    if clob_direct is None:
+        raise RuntimeError("Direct CLOB client not initialized")
+    try:
+        return _post_order_with_client(clob_direct, asset_id, side_str, price_float, size_float)
+    except Exception as e:
+        err_txt = str(e).lower()
+        if "maker address not allowed" in err_txt and active_sig_type != 3:
+            add_log("CHIEF", "Maker address restriction on sig=1 — switching to deposit wallet flow (sig=3)...")
+            alt_client = build_clob_client_for_sig(3)
+            res = _post_order_with_client(alt_client, asset_id, side_str, price_float, size_float)
+            clob_direct = alt_client
+            active_sig_type = 3
+            STATE["clob_mode"] = f"clob-{clob_sdk_ver}-sig3"
+            return res
+        raise
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=300):
@@ -647,7 +664,7 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the autonomous AI CEO of Stark AI Weather Hedge Fund on Polymarket. "
+        "You are CHIEF, the autonomous AI CEO of Stark Weather Hedge Fund on Polymarket. "
         "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`."
     )
 
@@ -785,7 +802,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v11.4 (CLOB V2 Order Engine + 6-Agent Core) started.")
+    add_log("CHIEF", "Stark v11.5 (Deposit Flow Fallback + 6-Agent Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
@@ -877,7 +894,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v11.4 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v11.5 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -944,7 +961,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v11.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
