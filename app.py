@@ -980,4 +980,355 @@ DASHBOARD_HTML = """
         <g id="node-METAR" class="agent-node"><polygon points="75,63 96,75 96,99 75,111 54,99 54,75" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="75" y="90" fill="#f59e0b" font-size="8.5" text-anchor="middle" font-weight="bold">METAR</text></g>
         <g id="node-CHIEF" class="agent-node node-active"><polygon points="160,98 192,116 192,154 160,172 128,154 128,116" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="132" fill="#f8fafc" font-size="10.5" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="144" fill="#34d399" font-size="8" text-anchor="middle">CEO CORE</text></g>
       </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background
+      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px; border:1px solid #1e293b;">
+        ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
+      </div>
+
+      <div class="vault-box">
+        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 METAMASK DEPOSIT & WITHDRAW (POLYGON)</h3>
+        <div class="vault-tabs">
+          <button id="tabDep" class="vtab active" onclick="switchVaultTab('dep')">⬇ Deposit from MetaMask</button>
+          <button id="tabWit" class="vtab" onclick="switchVaultTab('wit')">⬆ Withdraw to MetaMask</button>
+        </div>
+
+        <div id="panelDep">
+          <div style="font-size:11px; color:#94a3b8;">Apne <strong style="color:#fb923c;">MetaMask (Polygon Network)</strong> se is Polymarket Vault address par USDC / USDC.e bhejein:</div>
+          <div class="addr-pill" id="depAddr">0x21a658a1fd39a2c19353d642db9bc39815505494</div>
+          <div style="display:flex; gap:8px; align-items:center;">
+            <img src="https://api.qrserver.com/v1/create-qr-code/?size=74x74&data=0x21a658a1fd39a2c19353d642db9bc39815505494" alt="QR" style="border-radius:4px; border:1px solid #334155;"/>
+            <div style="flex:1;">
+              <button style="width:100%; margin-bottom:5px; background:#ea580c;" onclick="copyDepositAddr()">📋 Copy Vault Address</button>
+              <div id="copyStatus" style="font-size:10.5px; color:#34d399;"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="panelWit" style="display:none;">
+          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+            <span style="font-size:10.5px; color:#94a3b8;">Target MetaMask Address:</span>
+            <button type="button" style="padding:3px 7px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use My MetaMask</button>
+          </div>
+          <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address (Polygon)..." />
+          <div style="display:flex; gap:6px;">
+            <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1;" />
+            <select class="w-input" id="witTok" style="width:95px;">
+              <option value="USDC.e">USDC.e</option>
+              <option value="USDC">USDC</option>
+            </select>
+          </div>
+          <button style="width:100%; background:#ea580c;" onclick="submitWithdraw()">🦊 Withdraw to MetaMask</button>
+          <div id="witStatus" style="font-size:10.5px; color:#fde68a; margin-top:5px; word-break:break-all;"></div>
+        </div>
+      </div>
+    </div>
+
+    <div class="card">
+      <h3>📡 LIVE WALLET & STARK DECISION ACTIVITY</h3>
+      <div class="act-list" id="activityFeed">
+        <div class="act-item">Syncing live wallet & market activity...</div>
+      </div>
+
+      <h3 style="margin-top:14px;">🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
+      <div class="excel-wrap">
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Market</th>
+              <th style="text-align:right;">Shares</th>
+              <th style="text-align:right;">Entry</th>
+              <th style="text-align:right;">Now</th>
+              <th style="text-align:right;">Value</th>
+              <th style="text-align:right;">TP</th>
+              <th style="text-align:right;">Live PnL</th>
+            </tr>
+          </thead>
+          <tbody id="activeTable"><tr><td colspan="8">Syncing...</td></tr></tbody>
+        </table>
+      </div>
+
+      <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
+      <div class="excel-wrap">
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Market</th>
+              <th style="text-align:right;">Entry</th>
+              <th style="text-align:right;">Exit</th>
+              <th style="text-align:right;">Stake</th>
+              <th style="text-align:right;">Realized PnL</th>
+            </tr>
+          </thead>
+          <tbody id="closedTable"><tr><td colspan="6">No closed trades yet.</td></tr></tbody>
+        </table>
+      </div>
+
+      <h3 style="margin-top:14px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
+      <div class="logbox" id="logs"></div>
+    </div>
+
+    <div class="card">
+      <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
+      <div class="chatbox" id="chatbox"></div>
+      <div class="chat-input">
+        <input type="text" id="ceoInput" placeholder="CHIEF CEO se baat karein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
+      </div>
+    </div>
+  </div>
+
+<script>
+let lastChatLen = 0;
+let mySignerAddr = '';
+const AGENTS = ['SCAN', 'MODELS', 'RISK', 'FILLS', 'SIZE', 'METAR', 'CHIEF'];
+let visualCycleIdx = 0;
+
+function switchVaultTab(tab) {
+  document.getElementById('panelDep').style.display = tab === 'dep' ? 'block' : 'none';
+  document.getElementById('panelWit').style.display = tab === 'wit' ? 'block' : 'none';
+  document.getElementById('tabDep').classList.toggle('active', tab === 'dep');
+  document.getElementById('tabWit').classList.toggle('active', tab === 'wit');
+}
+
+function copyDepositAddr() {
+  const addr = document.getElementById('depAddr').innerText.trim();
+  navigator.clipboard.writeText(addr);
+  document.getElementById('copyStatus').innerText = '✅ Copied! MetaMask (Polygon) se USDC bhejein.';
+}
+
+async function fillMyMetaMask() {
+  if (window.ethereum) {
+    try {
+      const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
+      if (accounts && accounts[0]) {
+        document.getElementById('witTo').value = accounts[0];
+        return;
+      }
+    } catch (e) {}
+  }
+  if (mySignerAddr) {
+    document.getElementById('witTo').value = mySignerAddr;
+  }
+}
+
+async function submitWithdraw() {
+  const to = document.getElementById('witTo').value.trim();
+  const amt = parseFloat(document.getElementById('witAmt').value || '0');
+  const tok = document.getElementById('witTok').value;
+  const st = document.getElementById('witStatus');
+  st.innerText = '⏳ MetaMask address par Polygon USDC transfer bhej rahe hain...';
+  const res = await fetch('/api/withdraw', {
+    method: 'POST',
+    headers: {'Content-Type': 'application/json'},
+    body: JSON.stringify({to, amount: amt, token: tok})
+  });
+  const d = await res.json();
+  st.innerText = d.ok ? ('✅ Sent to MetaMask! ' + d.message) : ('❌ ' + d.message);
+  await refresh();
+}
+
+async function forceSyncNow() {
+  const btn = document.getElementById('syncBtn');
+  btn.disabled = true;
+  btn.innerText = '⏳ Syncing...';
+  try {
+    await fetch('/api/sync_now', {method: 'POST'});
+    await refresh();
+    btn.innerText = '✅ Synced!';
+  } catch (e) {
+    btn.innerText = '❌ Sync Error';
+  } finally {
+    setTimeout(() => {
+      btn.disabled = false;
+      btn.innerText = '🔄 Sync Wallet Now';
+    }, 1500);
+  }
+}
+
+function highlightAgentVisual(activeName) {
+  AGENTS.forEach(a => {
+    const node = document.getElementById('node-' + a);
+    const beam = document.getElementById('beam-' + a);
+    if (node) {
+      if (a === activeName || a === 'CHIEF') node.classList.add('node-active');
+      else node.classList.remove('node-active');
+    }
+    if (beam) {
+      if (a === activeName) beam.classList.add('active-beam');
+      else beam.classList.remove('active-beam');
+    }
+  });
+}
+
+setInterval(() => {
+  const pulseAgent = AGENTS[visualCycleIdx % AGENTS.length];
+  visualCycleIdx++;
+  highlightAgentVisual(pulseAgent);
+}, 1400);
+
+async function refresh() {
+  const res = await fetch('/api/state');
+  const d = await res.json();
+  if (d.signer_wallet) mySignerAddr = d.signer_wallet;
+  document.getElementById('status').innerText = d.status;
+  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
+  document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
+  document.getElementById('totalEquity').innerText = `$${(d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd)).toFixed(2)}`;
+  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
+  document.getElementById('activeAgentLabel').innerText = d.active_agent;
+  highlightAgentVisual(d.active_agent);
+
+  const af = document.getElementById('activityFeed');
+  if (d.live_activity_feed && d.live_activity_feed.length) {
+    af.innerHTML = d.live_activity_feed.map(item => `
+      <div class="act-item">
+        <small>${item.time} • <strong>${item.badge}</strong></small>
+        <strong>${item.title}</strong>
+        <div style="color:#94a3b8; font-size:10.5px;">${item.detail}</div>
+      </div>`).join('');
+  }
+
+  document.getElementById('openCount').innerText = d.active_positions.length;
+  document.getElementById('closedCount').innerText = d.closed_trades.length;
+
+  const ab = document.getElementById('activeTable');
+  ab.innerHTML = d.active_positions.length ? d.active_positions.map(p => `
+    <tr>
+      <td><span class="pill-open">${p.status_tag || 'OPEN'}</span></td>
+      <td>${p.market}</td>
+      <td class="num">${(p.shares || 0).toFixed(1)}</td>
+      <td class="num">$${p.entry_price.toFixed(2)}</td>
+      <td class="num">$${p.current_price.toFixed(2)}</td>
+      <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
+      <td class="num">$${p.target.toFixed(2)}</td>
+      <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying entry...</td></tr>';
+
+  const cb = document.getElementById('closedTable');
+  cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
+    <tr>
+      <td><span class="pill-closed">CLOSED</span></td>
+      <td>${t.market}</td>
+      <td class="num">$${t.entry.toFixed(2)}</td>
+      <td class="num">$${t.exit.toFixed(2)}</td>
+      <td class="num">$${t.stake.toFixed(2)}</td>
+      <td class="num ${t.pnl >= 0 ? 'pos' : 'neg'}">${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center; color:#94a3b8;">No closed trades yet.</td></tr>';
+
+  document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
+
+  if (d.ceo_chat.length !== lastChatLen) {
+    lastChatLen = d.ceo_chat.length;
+    const chatEl = document.getElementById('chatbox');
+    chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
+    chatEl.scrollTop = chatEl.scrollHeight;
+  }
+}
+
+async function sendCeoCmd() {
+  const inp = document.getElementById('ceoInput');
+  const btn = document.getElementById('sendBtn');
+  const chatEl = document.getElementById('chatbox');
+  const text = inp.value.trim();
+  if (!text) return;
+
+  inp.value = '';
+  btn.disabled = true;
+  btn.innerText = '...';
+
+  chatEl.innerHTML += `<div class="msg-owner">${text}</div><div class="msg-ceo" id="tempThinking">⚡ CHIEF analyzing...</div>`;
+  chatEl.scrollTop = chatEl.scrollHeight;
+
+  try {
+    await fetch('/api/ceo_chat', {
+      method: 'POST',
+      headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({message: text})
+    });
+    lastChatLen = 0;
+    await refresh();
+  } finally {
+    btn.disabled = false;
+    btn.innerText = 'Send';
+  }
+}
+
+setInterval(refresh, 3500);
+refresh();
+</script>
+</body>
+</html>
+"""
+
+
+@app.route("/")
+def index():
+    return render_template_string(DASHBOARD_HTML)
+
+
+@app.route("/api/state")
+def get_state():
+    return jsonify(STATE)
+
+
+@app.route("/api/sync_now", methods=["POST"])
+def api_sync_now():
+    sync_stark7200_portfolio()
+    return jsonify({"ok": True})
+
+
+@app.route("/api/withdraw", methods=["POST"])
+def api_withdraw():
+    data = request.get_json() or {}
+    to_addr = str(data.get("to", "")).strip()
+    amt = float(data.get("amount", 0))
+    tok = str(data.get("token", "USDC.e")).strip()
+    ok, msg = execute_polygon_usdc_withdrawal(to_addr, amt, tok)
+    return jsonify({"ok": ok, "message": msg})
+
+
+@app.route("/api/ceo_chat", methods=["POST"])
+def api_ceo_chat():
+    data = request.get_json() or {}
+    user_msg = data.get("message", "").strip()
+    if not user_msg:
+        return jsonify({"ok": False})
+    STATE["ceo_chat"].append({"role": "owner", "text": user_msg})
+    add_log("CHIEF", f"Boss message received: '{user_msg[:45]}'")
+    reply = ask_chief_ceo_brain(user_msg)
+    STATE["ceo_chat"].append({"role": "ceo", "text": reply})
+    return jsonify({"ok": True, "reply": reply})
+
+
+@app.route("/download_tax")
+def download_tax():
+    wb = openpyxl.Workbook()
+    ws = wb.active
+    ws.title = "Trade_Ledger"
+    ws.append(
+        [
+            "Timestamp",
+            "Market",
+            "Entry",
+            "Exit",
+            "Stake (pUSD)",
+            "PnL (pUSD)",
+            "PnL (INR @93)",
+            "Sec 115BBH Tax (31.2% INR)",
+        ]
+    )
+    for t in STATE["closed_trades"]:
+        inr = round(t["pnl"] * 93.0, 2)
+        tax = round(max(0.0, inr) * 0.312, 2)
+        ws.append([t["timestamp"], t["market"], t["entry"], t["exit"], t["stake"], t["pnl"], inr, tax])
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
+
+
+threading.Thread(target=stark_ai_worker, daemon=True).start()
+
+if __name__ == "__main__":
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
