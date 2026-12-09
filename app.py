@@ -3,11 +3,8 @@ import re
 import json
 import time
 import threading
-import smtplib
 from decimal import Decimal
 from datetime import datetime, timezone
-from email.mime.text import MIMEText
-from email.mime.multipart import MIMEMultipart
 from io import BytesIO
 
 import requests
@@ -15,15 +12,23 @@ import openpyxl
 from flask import Flask, jsonify, request, send_file, render_template_string
 from polymarket import PublicClient, SecureClient
 
+try:
+    from eth_account import Account
+except Exception:
+    Account = None
+
 app = Flask(__name__)
 
 # --- ENVIRONMENT VARIABLES ---
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
-POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "0x21a658a1fd39a2c19353d642Db9bc39815505494").strip()
+POLY_FUNDER = os.getenv("POLY_FUNDER_ADDRESS", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
-BOSS_EMAIL = os.getenv("BOSS_EMAIL", "").strip()
-GMAIL_APP_PASSWORD = os.getenv("GMAIL_APP_PASSWORD", "").strip()
 LIVE_TRADING = os.getenv("LIVE_TRADING", "true").lower() == "true"
+
+KNOWN_WALLETS = [
+    "0x21a658a1fd39a2c19353d642Db9bc39815505494",
+    "0x32b97599ED0acdDa56986Ec883198CE4680e7905",
+]
 
 POLYGON_RPCS = [
     "https://polygon-bor-rpc.publicnode.com",
@@ -66,7 +71,7 @@ STATE = {
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
     "linked_wallets": [],
-    "diagnostic_note": "Initializing...",
+    "diagnostic_note": "Scanning all wallets...",
     "owner_ideas": [],
     "lessons_learned": [],
     "metar_snapshot": {},
@@ -77,7 +82,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v9.7 Auto-Signature & CLOB Collateral Sync live hai."
+            "text": "Boss, Stark AI v9.8 Multi-Wallet + Signer Auto-Discovery live hai. Ab saare candidate addresses par ek saath balance aur trades scan ho rahe hain."
         }
     ]
 }
@@ -95,13 +100,29 @@ secure_client = None
 
 def get_all_candidate_wallets():
     wallets = set()
-    if POLY_FUNDER and POLY_FUNDER.startswith("0x"):
+    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
         wallets.add(POLY_FUNDER)
+    for kw in KNOWN_WALLETS:
+        if kw.startswith("0x") and len(kw) == 42:
+            wallets.add(kw)
+
+    # Derive Signer EOA directly from POLY_PRIVATE_KEY
+    if POLY_PRIVATE_KEY and Account:
+        try:
+            pk = POLY_PRIVATE_KEY if POLY_PRIVATE_KEY.startswith("0x") else "0x" + POLY_PRIVATE_KEY
+            acct = Account.from_key(pk)
+            if acct.address:
+                wallets.add(acct.address)
+        except Exception:
+            pass
+
     if secure_client:
         for attr in ("wallet", "address", "funder", "proxy_wallet", "signer_address"):
             val = getattr(secure_client, attr, None)
             if isinstance(val, str) and val.startswith("0x") and len(val) == 42:
                 wallets.add(val)
+
+    # Query Polymarket Gamma profile for each address to discover linked proxy wallets
     for w in list(wallets):
         try:
             r = requests.get(f"https://gamma-api.polymarket.com/public-profile?address={w}", timeout=6)
@@ -113,42 +134,61 @@ def get_all_candidate_wallets():
                         wallets.add(addr)
         except Exception:
             pass
-    STATE["linked_wallets"] = list(wallets)
-    return list(wallets)
 
-if POLY_PRIVATE_KEY and POLY_FUNDER:
-    last_init_err = ""
-    for sig_type in (1, 2, 0):
-        try:
-            client_try = SecureClient.create(
-                private_key=POLY_PRIVATE_KEY,
-                wallet=POLY_FUNDER,
-                signature_type=sig_type
-            )
-            bal_info = client_try.get_balance_allowance(asset_type="COLLATERAL")
-            secure_client = client_try
-            found = get_all_candidate_wallets()
-            add_log("CHIEF", f"SecureClient OK (sig_type={sig_type}) | CLOB: {str(bal_info)[:60]} | Wallets: {', '.join(w[:10]+'...' for w in found)}")
-            break
-        except Exception as e:
-            last_init_err = str(e)
-    if not secure_client:
-        try:
-            secure_client = SecureClient.create(
-                private_key=POLY_PRIVATE_KEY,
-                wallet=POLY_FUNDER
-            )
-            found = get_all_candidate_wallets()
-            add_log("CHIEF", f"SecureClient Fallback OK | Wallets: {', '.join(w[:10]+'...' for w in found)}")
-        except Exception as e:
-            add_log("RISK", f"SecureClient Init ERROR: {str(e)} | {last_init_err[:60]}")
+    STATE["linked_wallets"] = sorted(list(wallets))
+    return STATE["linked_wallets"]
+
+if POLY_PRIVATE_KEY:
+    try:
+        target_w = POLY_FUNDER if POLY_FUNDER.startswith("0x") else KNOWN_WALLETS[0]
+        secure_client = SecureClient.create(
+            private_key=POLY_PRIVATE_KEY,
+            wallet=target_w
+        )
+        found = get_all_candidate_wallets()
+        add_log("CHIEF", f"SecureClient OK | Scanning {len(found)} wallets: {', '.join(w[:10]+'...' for w in found)}")
+    except Exception as e:
+        add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
 else:
-    add_log("RISK", f"ENV CHECK: POLY_PRIVATE_KEY={'SET' if POLY_PRIVATE_KEY else 'MISSING'} | POLY_FUNDER={'SET' if POLY_FUNDER else 'MISSING'}")
+    add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
+
+def query_clob_collateral_usd():
+    if not secure_client:
+        return 0.0, ""
+    targets = [secure_client]
+    for sub_attr in ("_client", "clob_client", "client"):
+        sub = getattr(secure_client, sub_attr, None)
+        if sub is not None:
+            targets.append(sub)
+
+    for obj in targets:
+        for fn_name in ("get_balance_allowance", "get_balance", "get_collateral_balance"):
+            fn = getattr(obj, fn_name, None)
+            if not callable(fn):
+                continue
+            for call_variant in (
+                lambda: fn(asset_type="COLLATERAL"),
+                lambda: fn({"asset_type": "COLLATERAL"}),
+                lambda: fn(),
+            ):
+                try:
+                    res = call_variant()
+                    if isinstance(res, dict) and "balance" in res:
+                        raw_b = float(res["balance"])
+                        usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
+                        return usd, f"CLOB=${usd:.2f}"
+                    if isinstance(res, (int, float, Decimal)):
+                        val = float(res)
+                        usd = val / 1_000_000.0 if val > 10000 else val
+                        return usd, f"CLOB=${usd:.2f}"
+                except Exception:
+                    continue
+    return 0.0, ""
 
 def sync_live_wallet_balance():
     wallets = get_all_candidate_wallets()
     if not wallets:
-        STATE["diagnostic_note"] = "No 0x wallet address found in POLY_FUNDER_ADDRESS"
+        STATE["diagnostic_note"] = "No 0x wallet address found"
         return
 
     total_onchain_usd = 0.0
@@ -183,36 +223,16 @@ def sync_live_wallet_balance():
                 except Exception:
                     continue
 
-    clob_usd = 0.0
-    if secure_client:
-        for fn_name in ("get_balance_allowance", "get_balance", "get_collateral_balance"):
-            if hasattr(secure_client, fn_name):
-                try:
-                    res = (
-                        secure_client.get_balance_allowance(asset_type="COLLATERAL")
-                        if fn_name == "get_balance_allowance"
-                        else getattr(secure_client, fn_name)()
-                    )
-                    if isinstance(res, dict) and "balance" in res:
-                        raw_b = float(res["balance"])
-                        clob_usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                        fetched_any = True
-                        details.append(f"CLOB=${clob_usd:.2f}")
-                        break
-                    elif isinstance(res, (int, float, Decimal)):
-                        val = float(res)
-                        clob_usd = val / 1_000_000.0 if val > 10000 else val
-                        fetched_any = True
-                        details.append(f"CLOB=${clob_usd:.2f}")
-                        break
-                except Exception as e:
-                    details.append(f"{fn_name}_err:{str(e)[:35]}")
+    clob_usd, clob_note = query_clob_collateral_usd()
+    if clob_note:
+        fetched_any = True
+        details.append(clob_note)
 
     best_free = max(total_onchain_usd, clob_usd)
     if fetched_any:
         STATE["treasury_pusd"] = round(best_free, 2)
         STATE["balance_synced"] = True
-    STATE["diagnostic_note"] = f"Wallets={len(wallets)} | " + (", ".join(details) if details else "Zero ERC20/CLOB cash found on checked addresses")
+    STATE["diagnostic_note"] = f"Checked {len(wallets)} wallets | " + (", ".join(details) if details else "Zero ERC20/CLOB cash on checked addresses")
 
 def sync_wallet_positions_and_history():
     wallets = get_all_candidate_wallets()
@@ -522,7 +542,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     return True, stake, "Approved"
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.7 Auto-Signature & Live Desk booted.")
+    add_log("CHIEF", "Stark AI v9.8 Multi-Wallet & Live Desk booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
@@ -577,7 +597,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.7 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.8 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -586,7 +606,7 @@ DASHBOARD_HTML = """
     .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
     .kpi small { color:#94a3b8; font-size:11px; display:block; }
     .kpi strong { font-size:17px; color:#f8fafc; }
-    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; }
+    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; word-break:break-all; }
     .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
     .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
     h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
@@ -607,7 +627,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.7</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
