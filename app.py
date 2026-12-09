@@ -142,13 +142,15 @@ def query_clob_balance_all_modes():
                 if isinstance(res, dict):
                     raw_b = float(res.get("balance", 0) or 0)
                     usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                    diag_bits.append(f"s{st}=${usd:.2f}")
+                    diag_bits.append(f"s{st}=${usd:.2f}(raw={int(raw_b)})")
                     if usd > best_usd:
                         best_usd = usd
+                else:
+                    diag_bits.append(f"s{st}:{str(res)[:20]}")
             except Exception as e:
-                diag_bits.append(f"s{st}err:{str(e)[:18]}")
+                diag_bits.append(f"s{st}err:{str(e)[:28]}")
     except Exception as e:
-        diag_bits.append(f"err:{str(e)[:25]}")
+        diag_bits.append(f"err:{str(e)[:30]}")
     return best_usd, ",".join(diag_bits) if diag_bits else "0"
 
 
