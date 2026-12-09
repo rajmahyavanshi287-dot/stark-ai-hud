@@ -98,6 +98,8 @@ STATE = {
     "locked_orders_usd": 0.00,
     "portfolio_value_usd": 0.00,
     "total_equity_usd": 0.00,
+    "remaining_to_goal_usd": 200.00,
+    "goal_progress_pct": 0.0,
     "unrealized_pnl_total": 0.00,
     "capital_flow": {
         "cash_ratio_pct": 0.0,
@@ -145,7 +147,7 @@ STATE = {
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v13.0...",
+    "diagnostic_note": "Connecting Stark v13.1...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -161,7 +163,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v13.0 live hai! Ab open trades ka Live P/L real-time CLOB midpoint/last-trade price ke saath sync hota dikhega."
+            "text": "Boss, Stark v13.1 live hai! Top header mein Owner Target Floor aur Remaining to Achieve Goal dono real-time mein add ho gaye hain."
         }
     ],
 }
@@ -197,7 +199,6 @@ def push_activity(badge, title, detail, persistent=False):
 
 
 def fetch_live_token_price(token_id, fallback_price):
-    """Fetches real-time CLOB midpoint or last-trade price for accurate live P/L."""
     if not token_id:
         return round(float(fallback_price or 0.0), 4)
     try:
@@ -259,6 +260,9 @@ def compute_deadline_plan():
     tgt = float(STATE.get("target_floor", 200.00) or 200.00)
     eq = float(STATE.get("total_equity_usd", 0.0) or 0.0)
     gap = round(max(0.0, tgt - eq), 2)
+    prog_pct = round(min(100.0, (eq / tgt) * 100.0), 1) if tgt > 0 else 100.0
+    STATE["remaining_to_goal_usd"] = gap
+    STATE["goal_progress_pct"] = prog_pct
 
     dl_str = STATE.get("deadline_utc", "")
     if not dl_str:
@@ -959,7 +963,7 @@ def sync_stark7200_portfolio():
 
     hc = STATE.get("health_check", {})
     hc_tag = "HC:OK" if hc.get("ok") else f"HC:WARN({';'.join(hc.get('errors', []))[:55]})"
-    tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${max(0.0, round(STATE['target_floor'] - total_eq, 2)):.2f}"
+    tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${STATE['remaining_to_goal_usd']:.2f}"
     dl_plan = STATE.get("deadline_plan", {})
     dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "DL:NONE"
     cf = STATE.get("capital_flow", {})
@@ -1255,6 +1259,8 @@ def ask_chief_ceo_brain(user_msg):
         "unrealized_pnl_total_usd": STATE["unrealized_pnl_total"],
         "total_equity_usd": STATE["total_equity_usd"],
         "target_floor_usd": STATE["target_floor"],
+        "remaining_to_goal_usd": STATE["remaining_to_goal_usd"],
+        "goal_progress_pct": STATE["goal_progress_pct"],
         "target_archived": STATE["vault_locked"],
         "surplus_usd": STATE["surplus_usd"],
         "deadline_label": STATE["deadline_label"],
@@ -1433,7 +1439,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_ai_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark v13.0 (Real-Time Live P/L + Clean Layout + Live Edge/Exposure Controls) booting...")
+    add_log("CHIEF", "Stark v13.1 (6-Card Header w/ Target Floor & Remaining Goal + Real-Time Live P/L) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1615,10 +1621,10 @@ def stark_ai_worker():
                     persistent=False,
                 )
 
-                tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f}"
+                tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"Need ${STATE['remaining_to_goal_usd']:.2f} (${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f})"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | LivePnL:${STATE['unrealized_pnl_total']:+.2f} | Target: {tgt_state}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | LivePnL:${STATE['unrealized_pnl_total']:+.2f} | {tgt_state}",
                 )
             except Exception as e:
                 err_str = str(e)
@@ -1632,16 +1638,18 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v13.0 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v13.1 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     * { box-sizing: border-box; }
     html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:10px; flex-wrap:wrap; gap:8px; }
     .badge { background:#064e3b; color:#34d399; padding:4px 9px; border-radius:4px; font-weight:bold; font-size:11px; }
-    .kpis { display:grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap:10px; margin-top:10px; }
-    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:9px 12px; min-width:0; }
-    .kpi small { color:#94a3b8; font-size:10.5px; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
-    .kpi strong { font-size:15.5px; color:#f8fafc; display:block; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .kpis { display:grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap:8px; margin-top:10px; }
+    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:8px 10px; min-width:0; }
+    .kpi.kpi-target { border-left-color:#a855f7; }
+    .kpi.kpi-rem { border-left-color:#f59e0b; }
+    .kpi small { color:#94a3b8; font-size:9.8px; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .kpi strong { font-size:14px; color:#f8fafc; display:block; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
     .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:6px 10px; border-radius:6px; font-size:11px; margin-top:8px; overflow-wrap:anywhere; }
 
     .main-grid { display:grid; grid-template-columns: minmax(290px, 1.08fr) minmax(400px, 1.52fr) minmax(290px, 1.05fr); gap:12px; margin-top:12px; align-items:start; }
@@ -1702,6 +1710,9 @@ DASHBOARD_HTML = """
     .chat-input { display:flex; gap:6px; width:100%; }
     .chat-input input { flex:1; min-width:0; background:#040812; border:1px solid #334155; color:#f8fafc; padding:7px 8px; border-radius:4px; font-family:inherit; font-size:11.5px; }
 
+    @media (max-width: 1200px) {
+      .kpis { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
     @media (max-width: 1120px) {
       .main-grid { grid-template-columns: 1fr; }
       .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
@@ -1711,7 +1722,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.1</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -1721,10 +1732,12 @@ DASHBOARD_HTML = """
   <div class="diag-bar" id="diagBar">🔍 Wallet & API Diagnostic: Loading...</div>
 
   <div class="kpis">
-    <div class="kpi"><small>AVAILABLE TO WITHDRAW (LIVE)</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
+    <div class="kpi"><small>AVAILABLE TO WITHDRAW</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
-    <div class="kpi"><small id="livePnlLbl">LIVE OPEN P/L (REAL-TIME)</small><strong id="livePnlKpi" style="color:#34d399;">+$0.00</strong></div>
-    <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Edge>=1.15 | Max 65%</strong></div>
+    <div class="kpi kpi-target"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor" style="color:#c084fc;">$200.00</strong></div>
+    <div class="kpi kpi-rem"><small id="remGoalLbl">REMAINING TO ACHIEVE GOAL</small><strong id="remGoalVal" style="color:#fbbf24;">$200.00</strong></div>
+    <div class="kpi"><small id="livePnlLbl">LIVE OPEN P/L</small><strong id="livePnlKpi" style="color:#34d399;">+$0.00</strong></div>
+    <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:12.5px;">Edge>=1.15 | Max 65%</strong></div>
   </div>
 
   <div class="main-grid">
@@ -1826,7 +1839,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="edge score / exposure / target / deadline..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="target / deadline / edge score / exposure..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -1916,9 +1929,27 @@ async function refresh() {
   document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
   const availW = (d.available_to_withdraw_usd !== undefined ? d.available_to_withdraw_usd : d.treasury_pusd);
   const eqVal = (d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd));
+  const tgtVal = Number(d.target_floor || 200);
+  const remVal = (d.remaining_to_goal_usd !== undefined ? Number(d.remaining_to_goal_usd) : Math.max(0, tgtVal - eqVal));
+  const progPct = (d.goal_progress_pct !== undefined ? Number(d.goal_progress_pct) : (tgtVal > 0 ? Math.min(100, (eqVal / tgtVal) * 100) : 100));
+
   document.getElementById('availWithdraw').innerText = `$${availW.toFixed(2)}`;
   document.getElementById('panelAvailWithdraw').innerText = `$${availW.toFixed(2)}`;
   document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} ($${d.portfolio_value_usd.toFixed(2)})`;
+
+  document.getElementById('targetLbl').innerText = d.vault_locked ? 'OWNER TARGET (LOCKED)' : 'OWNER TARGET FLOOR';
+  document.getElementById('targetFloor').innerText = `$${tgtVal.toFixed(2)}` + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
+
+  const remEl = document.getElementById('remGoalVal');
+  if (remVal <= 0) {
+    document.getElementById('remGoalLbl').innerText = 'GOAL STATUS (100%)';
+    remEl.innerText = 'ACHIEVED!';
+    remEl.style.color = '#34d399';
+  } else {
+    document.getElementById('remGoalLbl').innerText = `REMAINING TO GOAL (${progPct.toFixed(0)}%)`;
+    remEl.innerText = `$${remVal.toFixed(2)}`;
+    remEl.style.color = '#fbbf24';
+  }
 
   const livePnl = Number(d.unrealized_pnl_total || 0);
   const pnlEl = document.getElementById('livePnlKpi');
