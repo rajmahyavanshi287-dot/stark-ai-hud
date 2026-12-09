@@ -2,6 +2,7 @@ import os
 import re
 import json
 import time
+import math
 import inspect
 import threading
 from datetime import datetime, timezone, timedelta
@@ -123,6 +124,10 @@ STATE = {
     "vault_locked": False,
     "target_archived_at": "",
     "surplus_usd": 0.00,
+    "compounding_milestones_usd": [200.0, 2000.0, 5000.0],
+    "active_milestone_usd": 200.0,
+    "next_beyond_milestone_usd": 2000.0,
+    "achieved_milestones_usd": [],
     "deadline_utc": "",
     "deadline_label": "Not Set",
     "deadline_plan": {
@@ -132,7 +137,7 @@ STATE = {
         "days_left": None,
         "req_per_day_usd": None,
         "req_per_hour_usd": None,
-        "urgency": "NO_DEADLINE",
+        "urgency": "ALWAYS_ON_24_7",
         "recommended_mode": "SPRINT_COMPOUND",
     },
     "min_confidence": 0.68,
@@ -163,7 +168,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark-EOA desk live hai! Target parsing, vault lock reset, open limit order sync, aur chat controls sab active hain."
+            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Koi fixed ceiling nahi hai—$200, $2,000, $5,000 aur uske aage bhi real edge milte hi compound karte rahenge."
         }
     ],
 }
@@ -258,12 +263,41 @@ def update_capital_flow_metrics(cash_usd, positions_val, total_eq):
     }
 
 
+def compute_compounding_milestone(eq):
+    """Open-ended milestones: starts from floor/200/2000/5000 and scales infinitely beyond."""
+    base_floor = float(STATE.get("target_floor", 200.00) or 200.00)
+    seed_list = sorted({round(base_floor, 2), 200.0, 2000.0, 5000.0})
+    chain = list(seed_list)
+    step_mult = 2.0
+    while chain[-1] <= max(eq, base_floor):
+        nxt = round(chain[-1] * step_mult, 2)
+        if nxt <= chain[-1]:
+            nxt = round(chain[-1] + 5000.0, 2)
+        chain.append(nxt)
+        if len(chain) > 25:
+            break
+
+    achieved = [m for m in chain if eq >= m and m > 0]
+    next_m = next((m for m in chain if m > eq), round(max(eq, 5000.0) * 2.0, 2))
+    active_m = next((m for m in chain if m >= base_floor and eq < m), next_m)
+
+    STATE["compounding_milestones_usd"] = chain[:8]
+    STATE["achieved_milestones_usd"] = achieved
+    STATE["active_milestone_usd"] = active_m
+    STATE["next_beyond_milestone_usd"] = next_m
+    return active_m, next_m, achieved
+
+
 def compute_deadline_plan():
     now = datetime.now(timezone.utc)
     tgt = float(STATE.get("target_floor", 200.00) or 200.00)
     eq = float(STATE.get("total_equity_usd", 0.0) or 0.0)
-    gap = round(max(0.0, tgt - eq), 2)
-    prog_pct = round(min(100.0, (eq / tgt) * 100.0), 1) if tgt > 0 else 100.0
+    active_m, next_m, achieved = compute_compounding_milestone(eq)
+
+    # Track remaining toward active milestone; if base target is passed, track toward next open-ended milestone
+    goal_ref = active_m if eq < tgt else next_m
+    gap = round(max(0.0, goal_ref - eq), 2)
+    prog_pct = round(min(100.0, (eq / goal_ref) * 100.0), 1) if goal_ref > 0 else 100.0
     STATE["remaining_to_goal_usd"] = gap
     STATE["goal_progress_pct"] = prog_pct
 
@@ -272,12 +306,15 @@ def compute_deadline_plan():
         plan = {
             "has_deadline": False,
             "gap_usd": gap,
+            "active_milestone_usd": goal_ref,
+            "next_beyond_milestone_usd": next_m,
+            "achieved_milestones_count": len(achieved),
             "hours_left": None,
             "days_left": None,
             "req_per_day_usd": None,
             "req_per_hour_usd": None,
-            "urgency": "ARCHIVED" if gap <= 0 else "NO_DEADLINE",
-            "recommended_mode": STATE.get("ceo_mode", "SPRINT_COMPOUND"),
+            "urgency": "COMPOUND_BEYOND_TARGET" if eq >= tgt else "ALWAYS_ON_24_7",
+            "recommended_mode": "AGGRESSIVE_SPRINT" if eq >= tgt else STATE.get("ceo_mode", "SPRINT_COMPOUND"),
         }
         STATE["deadline_plan"] = plan
         return plan
@@ -290,16 +327,16 @@ def compute_deadline_plan():
         hours_left = round(secs_left / 3600.0, 2)
         days_left = round(secs_left / 86400.0, 2)
 
-        if gap <= 0:
-            urgency = "TARGET_ACHIEVED"
+        if eq >= tgt:
+            urgency = "TARGET_ACHIEVED_COMPOUNDING"
             req_day = 0.0
             req_hr = 0.0
-            rec_mode = "SPRINT_COMPOUND"
+            rec_mode = "AGGRESSIVE_SPRINT"
         elif secs_left <= 0:
-            urgency = "DEADLINE_PASSED"
+            urgency = "DEADLINE_PASSED_CONTINUE"
             req_day = gap
             req_hr = gap
-            rec_mode = "SPRINT_COMPOUND"
+            rec_mode = "AGGRESSIVE_SPRINT"
         else:
             req_day = round(gap / max(days_left, 0.04), 2)
             req_hr = round(gap / max(hours_left, 1.0), 2)
@@ -317,6 +354,9 @@ def compute_deadline_plan():
             "has_deadline": True,
             "deadline_utc": dl_dt.strftime("%Y-%m-%d %H:%M UTC"),
             "gap_usd": gap,
+            "active_milestone_usd": goal_ref,
+            "next_beyond_milestone_usd": next_m,
+            "achieved_milestones_count": len(achieved),
             "hours_left": hours_left,
             "days_left": days_left,
             "req_per_day_usd": req_day,
@@ -328,6 +368,9 @@ def compute_deadline_plan():
         plan = {
             "has_deadline": False,
             "gap_usd": gap,
+            "active_milestone_usd": goal_ref,
+            "next_beyond_milestone_usd": next_m,
+            "achieved_milestones_count": len(achieved),
             "hours_left": None,
             "days_left": None,
             "req_per_day_usd": None,
@@ -686,7 +729,7 @@ def update_target_archive_status(total_equity_usd):
     if total_equity_usd >= tgt:
         if not STATE.get("vault_locked"):
             STATE["target_archived_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-            add_log("CHIEF", f"TARGET ARCHIVED! Equity ${total_equity_usd:.2f} >= Target ${tgt:.2f}. Vault locked & surplus compounding ON.")
+            add_log("CHIEF", f"TARGET ARCHIVED (${tgt:.2f})! Equity ${total_equity_usd:.2f} — no ceiling, compounding beyond into $2000/$5000+.")
         STATE["vault_locked"] = True
         STATE["vault_locked_pusd"] = round(max(STATE.get("vault_locked_pusd", 0.0), tgt), 2)
         STATE["surplus_usd"] = round(max(0.0, total_equity_usd - tgt), 2)
@@ -704,7 +747,7 @@ def call_gemini_brain(system_prompt, contents, max_tokens=360):
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
+        "generationConfig": {"temperature": 0.65, "maxOutputTokens": max_tokens},
     }
     models_to_try = (
         "gemini-3.1-flash-lite-preview",
@@ -741,7 +784,7 @@ def record_win_lesson(trade_rec, win_key):
     STATE["reviewed_win_keys"] = STATE["reviewed_win_keys"][-80:]
     lesson = (
         f"WIN +${trade_rec['pnl']:.2f} on '{trade_rec['market']}' (Entry ${trade_rec['entry']:.2f} -> Exit ${trade_rec['exit']:.2f}). "
-        f"Keep discipline: lock surplus above ${STATE['target_floor']:.2f}, avoid over-sizing on tail variance, and scale across multiple qualifying setups."
+        f"Keep discipline: compound beyond ${STATE['target_floor']:.2f} toward $2000/$5000+ and open-ended milestones without chasing low-edge noise."
     )
     STATE["lessons_learned"].insert(
         0,
@@ -753,7 +796,7 @@ def record_win_lesson(trade_rec, win_key):
         },
     )
     STATE["lessons_learned"] = STATE["lessons_learned"][:20]
-    add_log("CHIEF", f"WIN LEARNED on '{trade_rec['market'][:26]}' (+${trade_rec['pnl']:.2f}): protecting target & compounding surplus.")
+    add_log("CHIEF", f"WIN LEARNED on '{trade_rec['market'][:26]}' (+${trade_rec['pnl']:.2f}): compounding beyond cleanly.")
 
 
 def run_loss_post_mortem(trade_rec, loss_key):
@@ -788,7 +831,7 @@ def run_loss_post_mortem(trade_rec, loss_key):
     )
 
     ai_note = call_gemini_brain(
-        "You are CHIEF, autonomous CEO of Stark Weather Hedge Fund. In 2 concise Hinglish lines, explain why this trade lost, how the rule was upgraded, and how the same mistake is prevented next time.",
+        "You are CHIEF, the conversational AI desk head for Stark-EOA. Speak naturally like a sharp human colleague/CEO to your Owner—no robotic report template. In 2 concise Hinglish lines, explain why this trade lost, how the rule was upgraded, and how we avoid repeating it.",
         [{"role": "user", "parts": [{"text": json.dumps({"trade": trade_rec, "cause_hint": root_cause, "new_conf": STATE["min_confidence"], "new_max_entry": STATE["max_entry_price"]})}]}],
         max_tokens=180,
     )
@@ -880,7 +923,6 @@ def _sync_impl(force_closed=False):
     locked_orders_val = 0.0
     live_pnl_sum = 0.0
 
-    # 1. Filled / Open Positions from Data API
     try:
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
@@ -939,10 +981,8 @@ def _sync_impl(force_closed=False):
     except Exception as e:
         add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
-    # 2. Resting Open Limit Orders from CLOB
     open_orders = fetch_open_orders_safe() if clob_direct is not None else []
-    order_agg = {}
-    for o in open_orders:
+    for idx, o in enumerate(open_orders):
         try:
             if not isinstance(o, dict):
                 continue
@@ -959,6 +999,7 @@ def _sync_impl(force_closed=False):
             )
             if not oid:
                 continue
+            order_ref = str(o.get("id") or o.get("orderID") or o.get("order_id") or f"ord_{idx}")
             side_o = str(o.get("side") or "BUY").upper()
             price = float(o.get("price") or o.get("limit_price") or 0)
             orig_size = float(o.get("original_size") or o.get("size") or o.get("initial_size") or 0)
@@ -966,46 +1007,40 @@ def _sync_impl(force_closed=False):
             rem_size = max(0.0, orig_size - matched_size) if orig_size > 0 else 0.0
             if rem_size <= 0 or price <= 0:
                 continue
-            outcome_lbl = str(o.get("outcome") or "YES").upper()
-            a = order_agg.setdefault(
-                oid,
-                {"shares": 0.0, "cost": 0.0, "locked": 0.0, "n": 0, "outcome": outcome_lbl},
-            )
-            a["shares"] += rem_size
-            a["cost"] += price * rem_size
+
+            order_cost = round(price * rem_size, 2)
             if side_o == "BUY":
-                a["locked"] += price * rem_size
-            a["n"] += 1
+                locked_orders_val += order_cost
+
+            if oid in seen_tokens:
+                continue
+
+            live_px = fetch_live_token_price(oid, price)
+            outcome_lbl = str(o.get("outcome") or "YES").upper()
+            resolved = resolve_market_title_by_token(oid)
+            known_title = next(
+                (s_["market"] for s_ in STATE["session_orders"] if s_["token_id"] == oid), ""
+            ) or (f"{resolved[:38]} ({outcome_lbl})" if resolved else f"Limit Order ({oid[:10]}...)")
+
+            combined_active.append(
+                {
+                    "token_id": oid,
+                    "order_id": order_ref,
+                    "status_tag": "OPEN LIMIT",
+                    "market": known_title,
+                    "shares": round(rem_size, 1),
+                    "entry_price": round(price, 2),
+                    "current_price": round(live_px, 2),
+                    "stake": order_cost,
+                    "value": order_cost,
+                    "target": STATE["auto_tp_price"],
+                    "unrealized_pnl": 0.0,
+                }
+            )
+            seen_tokens.add(oid)
         except Exception as e:
             add_log("RISK", f"order parse err: {str(e)[:100]}")
 
-    for oid, a in order_agg.items():
-        locked_orders_val += a["locked"]
-        if oid in seen_tokens or a["shares"] <= 0:
-            continue
-        avg_px = a["cost"] / a["shares"]
-        live_px = fetch_live_token_price(oid, avg_px)
-        resolved = resolve_market_title_by_token(oid)
-        known_title = next(
-            (s_["market"] for s_ in STATE["session_orders"] if s_["token_id"] == oid), ""
-        ) or (f"{resolved[:38]} ({a['outcome']})" if resolved else f"Limit Order ({oid[:10]}...)")
-        combined_active.append(
-            {
-                "token_id": oid,
-                "status_tag": "OPEN LIMIT" if a["n"] == 1 else f"{a['n']}x LIMIT",
-                "market": known_title,
-                "shares": round(a["shares"], 1),
-                "entry_price": round(avg_px, 2),
-                "current_price": round(live_px, 2),
-                "stake": round(a["cost"], 2),
-                "value": round(a["cost"], 2),
-                "target": STATE["auto_tp_price"],
-                "unrealized_pnl": 0.0,
-            }
-        )
-        seen_tokens.add(oid)
-
-    # 3. Recently Placed Session Orders (before CLOB indexing catches up)
     now_ts = time.time()
     kept_session = []
     for so in STATE["session_orders"]:
@@ -1055,9 +1090,10 @@ def _sync_impl(force_closed=False):
 
     hc = STATE.get("health_check", {})
     hc_tag = "HC:OK" if hc.get("ok") else f"HC:WARN({';'.join(hc.get('errors', []))[:55]})"
-    tgt_tag = "TARGET:ARCHIVED" if STATE["vault_locked"] else f"NEED:${STATE['remaining_to_goal_usd']:.2f}"
+    next_m = STATE.get("next_beyond_milestone_usd", 2000.0)
+    tgt_tag = f"TARGET:ARCHIVED(+${STATE['surplus_usd']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"NEED:${STATE['remaining_to_goal_usd']:.2f}"
     dl_plan = STATE.get("deadline_plan", {})
-    dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "DL:NONE"
+    dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "24/7_UNLIMITED_COMPOUND"
     cf = STATE.get("capital_flow", {})
     cf_tag = f"FLOW:{cf.get('flow_state')}(Exp:{cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
     edge_tag = f"EDGE>={STATE['opportunity_guard'].get('min_edge_score')}"
@@ -1277,7 +1313,8 @@ def get_book_info(token_id):
     return best_bid, best_ask, tick, min_size, neg_risk
 
 
-def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, post_only=True):
+def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mode="LIMIT"):
+    """Execute either a maker post-only limit order or a capped marketable order without silent surprises."""
     if clob_direct is None:
         raise RuntimeError("Deposit CLOB client not initialized")
 
@@ -1288,18 +1325,25 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
         from py_clob_client.order_builder.constants import BUY, SELL
 
     is_buy = side_str.upper() == "BUY"
+    use_post_only = order_mode.upper() != "MARKET"
     best_bid, best_ask, tick, min_size, neg_risk = get_book_info(asset_id)
+    max_cap = float(STATE.get("max_entry_price", 0.42))
 
     price = float(price_float)
-    if post_only:
+    if use_post_only:
         if is_buy:
-            max_cap = float(STATE.get("max_entry_price", 0.42))
             price = min(price, best_ask - tick, max_cap)
         else:
             price = max(price, best_bid + tick)
+    else:
+        if is_buy and 0.0 < best_ask < 1.0:
+            price = min(max(price, best_ask), max_cap)
+        elif not is_buy and best_bid > 0.0:
+            price = max(price, best_bid)
+
     price = round(round(price / tick) * tick, 4)
     if price < tick or price > 1 - tick:
-        raise ValueError(f"No valid post-only price (bid={best_bid}, ask={best_ask}, tick={tick})")
+        raise ValueError(f"No valid order price (mode={order_mode}, bid={best_bid}, ask={best_ask}, tick={tick})")
 
     size = float(max(min_size, int(round(float(size_float)))))
 
@@ -1319,8 +1363,8 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
     )
 
     sig = inspect.signature(clob_direct.post_order)
-    if "post_only" in sig.parameters:
-        return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)
+    if use_post_only and "post_only" in sig.parameters:
+        return clob_direct.post_order(signed, OrderType.GTC, post_only=True)
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
@@ -1390,6 +1434,8 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
+        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes, monitors, compounds surplus beyond target, and gives honest ground truth.",
+        "open_ended_compounding": "Milestones ($200, $2000, $5000, and rolling milestones beyond) are stepping stones, never a hard stop or ceiling. Compound surplus when real edge exists; never take random trades or stop scaling just because a milestone is crossed.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
@@ -1403,6 +1449,9 @@ def ask_chief_ceo_brain(user_msg):
         "unrealized_pnl_total_usd": STATE["unrealized_pnl_total"],
         "total_equity_usd": STATE["total_equity_usd"],
         "target_floor_usd": STATE["target_floor"],
+        "active_milestone_usd": STATE["active_milestone_usd"],
+        "next_beyond_milestone_usd": STATE["next_beyond_milestone_usd"],
+        "achieved_milestones_usd": STATE["achieved_milestones_usd"],
         "remaining_to_goal_usd": STATE["remaining_to_goal_usd"],
         "goal_progress_pct": STATE["goal_progress_pct"],
         "target_archived": STATE["vault_locked"],
@@ -1418,9 +1467,9 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the autonomous AI CEO of Stark-EOA Weather Hedge Fund on Polymarket. "
-        "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`. "
-        "Confirm any live rule changes (min_edge_score, max_exposure_pct, target, deadline, mode) and explain their impact clearly."
+        "You are CHIEF, the conversational AI desk lead for Stark-EOA. Talk like a real, sharp, direct human colleague/CEO to your Owner (Boss) in natural Hinglish—never repeat a rigid status template or robotic checklist unless asked. "
+        "Keep accountability crystal clear: Boss is the owner and answerable; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades. "
+        "When opportunities are thin on a day, treat it calmly—no forced trades, compound when real edge shows up."
     )
 
     history = []
@@ -1558,7 +1607,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
     if ev < STATE["min_ev"]:
         return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
 
-    add_log("SIZE", "Calculating Capital-Flow-Aware + Vault-Lock stake...")
+    add_log("SIZE", "Confidence-scaled sizing with real-time cash & open-ended compounding...")
     bal = float(STATE["treasury_pusd"] if available_cash_override is None else available_cash_override)
     tgt = STATE["target_floor"]
     update_target_archive_status(STATE.get("total_equity_usd", bal))
@@ -1568,24 +1617,27 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
         return False, 0.0, f"Exposure {cf.get('exposure_pct')}% >= cap {cf.get('max_exposure_pct')}%"
 
     min_order_cost = round(5.0 * yes_price, 2)
+    conf_scale = max(0.75, min(1.35, float(ai_conf) / 0.72))
+
     if STATE["vault_locked"]:
         surplus = round(max(0.0, STATE.get("total_equity_usd", bal) - tgt), 2)
         if surplus < 0.50:
-            return False, 0.0, "Target archived & Vault-Lock active: surplus < $0.50"
-        stake = min(12.0, round(surplus * 0.25, 2))
+            return False, 0.0, "Target archived; waiting for >= $0.50 surplus to compound"
+        dynamic_cap = max(18.0, round(bal * 0.25, 2))
+        stake = min(round(bal * 0.45, 2), round(max(min_order_cost, surplus * 0.25 * conf_scale), 2), dynamic_cap)
     else:
-        pct = (0.12 if payout_mult >= 7.0 else 0.18) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
-        stake = max(min_order_cost, round(bal * pct, 2))
-        stake = min(stake, round(bal * 0.45, 2), 6.0)
+        base_pct = (0.12 if payout_mult >= 7.0 else 0.18) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
+        stake = max(min_order_cost, round(bal * base_pct * conf_scale, 2))
+        stake = min(stake, round(bal * 0.45, 2), 8.0)
 
     if bal < min_order_cost or stake < min_order_cost:
-        return False, 0.0, f"Bal ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
-    return True, stake, "Approved"
+        return False, 0.0, f"FreeCash ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
+    return True, stake, f"Approved(conf_scale={conf_scale:.2f}x)"
 
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk booting (Book-Aware Post-Only + Open Order Sync + Target/Vault Lock + Live P/L)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Hybrid Limit/Market + Confidence Sizing + Cash Guard)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1603,7 +1655,8 @@ def stark_eoa_worker():
         f"Stark-EOA Connected | Free Cash: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
-    bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
+    bought_tokens = {p["token_id"] for p in STATE["active_positions"] if p.get("token_id")}
+    seen_markets = {str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market")}
     last_weather_sync = 0
     last_health_sync = time.time()
     failed_until = {}
@@ -1618,6 +1671,7 @@ def stark_eoa_worker():
 
                 sync_stark_eoa_portfolio()
                 bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
+                seen_markets.update(str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market"))
 
                 if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
@@ -1656,6 +1710,7 @@ def stark_eoa_worker():
                                 "ai_conf": ai_conf,
                                 "ev": ev,
                                 "question": question,
+                                "q_key": q_key,
                             }
                         )
 
@@ -1678,13 +1733,13 @@ def stark_eoa_worker():
                     )
                     add_log(
                         "RISK",
-                        f"Opportunity guard active: {len(candidates)} setups, top score {top_score} < {min_score_req}. Skipping random trades.",
+                        f"Lighter opportunity day: {len(candidates)} setups, top score {top_score} < {min_score_req}. Holding cash calmly until real edge appears.",
                     )
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
                     guard["last_decision"] = f"SKIP_CAPITAL_FLOW({cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
                     add_log(
                         "SIZE",
-                        f"Capital flow guard: exposure {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}%. Holding cash.",
+                        f"Exposure at {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}%. Waiting for positions/orders to settle.",
                     )
                 else:
                     guard["last_decision"] = f"EXECUTE_READY(count={len(candidates)},top_score={top_score})"
@@ -1695,10 +1750,11 @@ def stark_eoa_worker():
                             continue
                         if failed_until.get(c["token_yes"], 0) > time.time():
                             continue
+                        if c["token_yes"] in bought_tokens or (c["q_key"] and c["q_key"] in seen_markets):
+                            continue
                         if (
                             clob_direct is not None
                             and STATE["live_trading_active"]
-                            and c["token_yes"] not in bought_tokens
                             and (len(STATE["active_positions"]) + orders_placed_this_cycle) < STATE["max_open_positions"]
                             and running_cash_budget >= 0.50
                         ):
@@ -1707,9 +1763,16 @@ def stark_eoa_worker():
                             )
                             if not approved:
                                 continue
-                            shares = max(5.0, float(int(round(stake / c["yes_price"]))))
-                            limit_bid = max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"]
-                            order_val = round(shares * limit_bid, 2)
+
+                            use_marketable = (c["score"] >= round(min_score_req + 0.35, 2) and c["ai_conf"] >= 0.78)
+                            order_mode = "MARKET" if use_marketable else "LIMIT"
+                            exec_px = (
+                                min(STATE["max_entry_price"], round(c["yes_price"] + 0.01, 2))
+                                if use_marketable
+                                else (max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"])
+                            )
+                            shares = max(5.0, float(int(round(stake / max(exec_px, 0.01)))))
+                            order_val = round(shares * exec_px, 2)
                             if order_val > running_cash_budget:
                                 continue
 
@@ -1717,9 +1780,9 @@ def stark_eoa_worker():
                                 with order_lock:
                                     add_log(
                                         "FILLS",
-                                        f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
+                                        f"{order_mode} BUY {shares} @ ${exec_px:.2f} ({c['payout_mult']}x, conf {int(c['ai_conf']*100)}%) | {c['city_tag']} | {c['question'][:28]}",
                                     )
-                                    res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
+                                    res = send_polymarket_order(c["token_yes"], "BUY", exec_px, shares, order_mode=order_mode)
                             except Exception as oe:
                                 failed_until[c["token_yes"]] = time.time() + 600
                                 full_err = str(oe)
@@ -1728,6 +1791,8 @@ def stark_eoa_worker():
                                 continue
 
                             bought_tokens.add(c["token_yes"])
+                            if c["q_key"]:
+                                seen_markets.add(c["q_key"])
                             orders_placed_this_cycle += 1
                             running_cash_budget = round(max(0.0, running_cash_budget - order_val), 2)
 
@@ -1736,11 +1801,11 @@ def stark_eoa_worker():
                                 {
                                     "token_id": c["token_yes"],
                                     "created_ts": time.time(),
-                                    "status_tag": "OPEN LIMIT",
+                                    "status_tag": "MARKET/LIVE" if use_marketable else "OPEN LIMIT",
                                     "market": f"{c['question'][:40]} (YES)",
                                     "shares": round(shares, 1),
-                                    "entry_price": round(limit_bid, 2),
-                                    "current_price": round(limit_bid, 2),
+                                    "entry_price": round(exec_px, 2),
+                                    "current_price": round(exec_px, 2),
                                     "stake": order_val,
                                     "value": order_val,
                                     "target": STATE["auto_tp_price"],
@@ -1749,26 +1814,26 @@ def stark_eoa_worker():
                             )
 
                             push_activity(
-                                "LIMIT ORDER PLACED",
-                                f"BUY {shares} shares @ ${limit_bid:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
+                                f"{order_mode} ORDER PLACED",
+                                f"BUY {shares} shares @ ${exec_px:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
                                 f"{c['question']} | Resp: {str(res)[:65]}",
                                 persistent=True,
                             )
-                            add_log("FILLS", f"LIMIT ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
+                            add_log("FILLS", f"{order_mode} ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
 
                 if orders_placed_this_cycle > 0:
                     sync_stark_eoa_portfolio()
 
-                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "No strong weather brackets right now (no random trade)"
+                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "Lighter opportunity day—waiting for strong edge (no random trade)"
                 if not STATE["live_trading_active"]:
                     hc_errs = "; ".join(STATE["health_check"].get("errors", []))
                     status_reason = f"Found {len(in_band_list)} setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
                 elif not enough_opps or not strong_edge:
-                    status_reason = f"Low-Opp Guard: {len(in_band_list)} setups (top {top_score} < {min_score_req}) -> No random trade"
+                    status_reason = f"Lighter Day: {len(in_band_list)} setups (top {top_score} < {min_score_req}) -> No random trade"
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
                     status_reason = f"Exposure {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}% -> Capital flow hold"
                 elif STATE["treasury_pusd"] < 0.50:
-                    status_reason = f"Cash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
+                    status_reason = f"FreeCash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
                 else:
                     status_reason = f"Found {len(in_band_list)} setups | Placed {orders_placed_this_cycle} this cycle"
 
@@ -1779,10 +1844,11 @@ def stark_eoa_worker():
                     persistent=False,
                 )
 
-                tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"Need ${STATE['remaining_to_goal_usd']:.2f} (${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f})"
+                next_m = STATE.get("next_beyond_milestone_usd", 2000.0)
+                tgt_state = f"COMPOUNDING(+${STATE['surplus_usd']:.2f} past ${STATE['target_floor']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"Need ${STATE['remaining_to_goal_usd']:.2f} (${STATE['total_equity_usd']:.2f}/${STATE['active_milestone_usd']:g})"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | LivePnL:${STATE['unrealized_pnl_total']:+.2f} | {tgt_state}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | FreeCash:${STATE['treasury_pusd']:.2f} | {tgt_state}",
                 )
             except Exception as e:
                 err_str = str(e)
@@ -1893,7 +1959,7 @@ DASHBOARD_HTML = """
     <div class="kpi"><small>AVAILABLE TO WITHDRAW</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
     <div class="kpi kpi-target"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor" style="color:#c084fc;">$200.00</strong></div>
-    <div class="kpi kpi-rem"><small id="remGoalLbl">REMAINING TO ACHIEVE GOAL</small><strong id="remGoalVal" style="color:#fbbf24;">$200.00</strong></div>
+    <div class="kpi kpi-rem"><small id="remGoalLbl">REMAINING TO MILESTONE</small><strong id="remGoalVal" style="color:#fbbf24;">$200.00</strong></div>
     <div class="kpi"><small id="livePnlLbl">LIVE OPEN P/L</small><strong id="livePnlKpi" style="color:#34d399;">+$0.00</strong></div>
     <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:12.5px;">Edge>=1.15 | Max 65%</strong></div>
   </div>
@@ -2088,6 +2154,7 @@ async function refresh() {
   const availW = (d.available_to_withdraw_usd !== undefined ? d.available_to_withdraw_usd : d.treasury_pusd);
   const eqVal = (d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd));
   const tgtVal = Number(d.target_floor || 200);
+  const nextBeyond = Number(d.next_beyond_milestone_usd || 2000);
   const remVal = (d.remaining_to_goal_usd !== undefined ? Number(d.remaining_to_goal_usd) : Math.max(0, tgtVal - eqVal));
   const progPct = (d.goal_progress_pct !== undefined ? Number(d.goal_progress_pct) : (tgtVal > 0 ? Math.min(100, (eqVal / tgtVal) * 100) : 100));
 
@@ -2095,13 +2162,13 @@ async function refresh() {
   document.getElementById('panelAvailWithdraw').innerText = `$${availW.toFixed(2)}`;
   document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} ($${d.portfolio_value_usd.toFixed(2)})`;
 
-  document.getElementById('targetLbl').innerText = d.vault_locked ? 'OWNER TARGET (LOCKED)' : 'OWNER TARGET FLOOR';
+  document.getElementById('targetLbl').innerText = d.vault_locked ? `FLOOR LOCKED -> $${nextBeyond.toLocaleString()}+` : 'OWNER TARGET FLOOR';
   document.getElementById('targetFloor').innerText = `$${tgtVal.toFixed(2)}` + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
 
   const remEl = document.getElementById('remGoalVal');
-  if (remVal <= 0) {
-    document.getElementById('remGoalLbl').innerText = 'GOAL STATUS (100%)';
-    remEl.innerText = 'ACHIEVED!';
+  if (d.vault_locked) {
+    document.getElementById('remGoalLbl').innerText = `NEXT MILESTONE $${nextBeyond.toLocaleString()} (${progPct.toFixed(0)}%)`;
+    remEl.innerText = `$${remVal.toFixed(2)}`;
     remEl.style.color = '#34d399';
   } else {
     document.getElementById('remGoalLbl').innerText = `REMAINING TO GOAL (${progPct.toFixed(0)}%)`;
@@ -2154,7 +2221,7 @@ async function refresh() {
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
       <td class="num">$${p.target.toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for strong, non-random Post-Only entries...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for strong, non-random entries...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
