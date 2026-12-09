@@ -86,7 +86,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v11.5 live hai! Deposit wallet flow (signature_type=3) fallback active ho gaya hai."
+            "text": "Boss, Stark v11.6 live hai! API key signer aur order signer sync fix active ho gaya hai."
         }
     ],
 }
@@ -586,18 +586,25 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     global clob_direct, active_sig_type
     if clob_direct is None:
         raise RuntimeError("Direct CLOB client not initialized")
+
     try:
         return _post_order_with_client(clob_direct, asset_id, side_str, price_float, size_float)
     except Exception as e:
         err_txt = str(e).lower()
-        if "maker address not allowed" in err_txt and active_sig_type != 3:
-            add_log("CHIEF", "Maker address restriction on sig=1 — switching to deposit wallet flow (sig=3)...")
-            alt_client = build_clob_client_for_sig(3)
-            res = _post_order_with_client(alt_client, asset_id, side_str, price_float, size_float)
-            clob_direct = alt_client
-            active_sig_type = 3
-            STATE["clob_mode"] = f"clob-{clob_sdk_ver}-sig3"
-            return res
+        if any(k in err_txt for k in ("maker address not allowed", "signer address has to be the address of the api key")):
+            for candidate_st in (3, 2):
+                if active_sig_type == candidate_st:
+                    continue
+                try:
+                    add_log("CHIEF", f"Signer/flow mismatch on sig={active_sig_type} — retrying with fresh client (sig={candidate_st})...")
+                    fresh_client = build_clob_client_for_sig(candidate_st)
+                    res = _post_order_with_client(fresh_client, asset_id, side_str, price_float, size_float)
+                    clob_direct = fresh_client
+                    active_sig_type = candidate_st
+                    STATE["clob_mode"] = f"clob-{clob_sdk_ver}-sig{candidate_st}"
+                    return res
+                except Exception as inner_e:
+                    add_log("RISK", f"Retry sig={candidate_st} err: {str(inner_e)[:80]}")
         raise
 
 
@@ -802,7 +809,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v11.5 (Deposit Flow Fallback + 6-Agent Core) started.")
+    add_log("CHIEF", "Stark v11.6 (Signer-Synced Client + 6-Agent Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
@@ -894,7 +901,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v11.5 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v11.6 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -961,7 +968,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v11.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
