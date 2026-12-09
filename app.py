@@ -77,7 +77,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v9.5 Diagnostic + Live Sync active hai. Ab koi bhi wallet ya API error chhupega nahi—seedha terminal aur chat mein dikhega."
+            "text": "Boss, Stark AI v9.6 Fast-Sync active hai. CLOB Collateral balance fix aur instant CEO chat dono live hain."
         }
     ]
 }
@@ -169,10 +169,14 @@ def sync_live_wallet_balance():
 
     clob_usd = 0.0
     if secure_client:
-        for fn_name in ("get_balance", "get_collateral_balance", "get_balance_allowance"):
+        for fn_name in ("get_balance_allowance", "get_balance", "get_collateral_balance"):
             if hasattr(secure_client, fn_name):
                 try:
-                    res = getattr(secure_client, fn_name)()
+                    res = (
+                        secure_client.get_balance_allowance(asset_type="COLLATERAL")
+                        if fn_name == "get_balance_allowance"
+                        else getattr(secure_client, fn_name)()
+                    )
                     if isinstance(res, dict) and "balance" in res:
                         raw_b = float(res["balance"])
                         clob_usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
@@ -186,7 +190,7 @@ def sync_live_wallet_balance():
                         details.append(f"CLOB=${clob_usd:.2f}")
                         break
                 except Exception as e:
-                    details.append(f"{fn_name}_err:{str(e)[:30]}")
+                    details.append(f"{fn_name}_err:{str(e)[:35]}")
 
     best_free = max(total_onchain_usd, clob_usd)
     if fetched_any:
@@ -204,7 +208,6 @@ def sync_wallet_positions_and_history():
     pos_value_sum = 0.0
 
     for w in wallets:
-        # Check Polymarket total portfolio value endpoint
         try:
             v_resp = requests.get(f"https://data-api.polymarket.com/value?user={w}", timeout=8)
             if v_resp.status_code == 200:
@@ -216,7 +219,6 @@ def sync_wallet_positions_and_history():
         except Exception:
             pass
 
-        # Active open positions
         try:
             resp = requests.get(
                 f"https://data-api.polymarket.com/positions?user={w}&sizeThreshold=0.001",
@@ -250,7 +252,6 @@ def sync_wallet_positions_and_history():
         except Exception as e:
             add_log("RISK", f"Positions API err ({w[:8]}): {str(e)[:60]}")
 
-    # Unfilled Open Limit Orders from CLOB
     if secure_client and hasattr(secure_client, "get_orders"):
         try:
             raw_orders = secure_client.get_orders()
@@ -282,7 +283,6 @@ def sync_wallet_positions_and_history():
     STATE["active_positions"] = combined_active
     STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
 
-    # Closed / Activity History
     for w in wallets:
         try:
             c_resp = requests.get(
@@ -324,44 +324,28 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
             return getattr(secure_client, fn)(signed)
     raise RuntimeError("No order submission method found on SecureClient")
 
-def call_gemini_brain(system_prompt, contents, max_tokens=450):
+def call_gemini_brain(system_prompt, contents, max_tokens=300):
     if not GEMINI_API_KEY:
-        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai. Google AI Studio (aistudio.google.com/apikey) se AIzaSy... key bana kar save karein."
+        return "ERROR: Railway Variables mein GEMINI_API_KEY missing hai."
     last_err = ""
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
         "generationConfig": {"temperature": 0.5, "maxOutputTokens": max_tokens}
     }
-    for model_name in ("gemini-2.5-flash", "gemini-3-flash-preview", "gemini-2.0-flash"):
-        # Try 1: x-goog-api-key header
+    for model_name in ("gemini-3-flash-preview", "gemini-3.1-flash-lite-preview"):
         try:
             resp = requests.post(
                 f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent",
                 headers={"Content-Type": "application/json", "x-goog-api-key": GEMINI_API_KEY},
                 json=payload,
-                timeout=15
+                timeout=8
             )
             if resp.status_code == 200:
                 return resp.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} (header) -> {resp.status_code}: {resp.text[:140]}"
+            last_err = f"{model_name} -> {resp.status_code}: {resp.text[:120]}"
         except Exception as e:
-            last_err = f"{model_name} -> {str(e)[:100]}"
-
-        # Try 2: ?key= query parameter
-        try:
-            resp2 = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model_name}:generateContent?key={GEMINI_API_KEY}",
-                headers={"Content-Type": "application/json"},
-                json=payload,
-                timeout=15
-            )
-            if resp2.status_code == 200:
-                return resp2.json()["candidates"][0]["content"]["parts"][0]["text"].strip()
-            last_err = f"{model_name} (query) -> {resp2.status_code}: {resp2.text[:140]}"
-        except Exception as e:
-            last_err = f"{model_name} -> {str(e)[:100]}"
-
+            last_err = f"{model_name} -> {str(e)[:80]}"
     return f"Gemini API Error: {last_err}"
 
 def ask_chief_ceo_brain(user_msg):
@@ -395,25 +379,25 @@ def ask_chief_ceo_brain(user_msg):
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "target_floor_usd": STATE["target_floor"],
         "active_positions": STATE["active_positions"],
-        "closed_trades": STATE["closed_trades"][:8],
-        "recent_system_logs": STATE["logs"][:10],
+        "closed_trades": STATE["closed_trades"][:5],
+        "recent_system_logs": STATE["logs"][:6],
         "actions_executed_just_now": action_notes
     }
 
     system_prompt = (
         "You are CHIEF, the autonomous AI CEO of Stark AI Weather Hedge Fund on Polymarket. "
-        "The user is your Boss (Owner). Reply in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`."
+        "The user is your Boss (Owner). Reply concisely in direct, natural Hinglish using exact live numbers from `LIVE_TELEMETRY`."
     )
 
     history = []
-    for m in STATE["ceo_chat"][-6:]:
+    for m in STATE["ceo_chat"][-4:]:
         role = "user" if m["role"] == "owner" else "model"
         history.append({"role": role, "parts": [{"text": m["text"]}]})
     history.append({
         "role": "user",
         "parts": [{"text": f"LIVE_TELEMETRY:\n{json.dumps(live_context)}\n\nBOSS_MESSAGE: {user_msg}"}]
     })
-    return call_gemini_brain(system_prompt, history, max_tokens=450)
+    return call_gemini_brain(system_prompt, history, max_tokens=300)
 
 def agent_scan_weather_markets():
     add_log("SCAN", "Crawling Polymarket Gamma API for strict weather & temperature brackets...")
@@ -522,7 +506,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     return True, stake, "Approved"
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.5 Diagnostic & Live Sync booted.")
+    add_log("CHIEF", "Stark AI v9.6 Fast-Sync & Live Desk booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
@@ -530,7 +514,6 @@ def stark_ai_worker():
     last_weather_sync = 0
 
     while True:
-        now = datetime.now(timezone.utc)
         if STATE["status"] == "ACTIVE":
             try:
                 sync_live_wallet_balance()
@@ -578,7 +561,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.5 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v9.6 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -608,7 +591,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.5</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.6</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
@@ -723,17 +706,24 @@ async function refresh() {
 async function sendCeoCmd() {
   const inp = document.getElementById('ceoInput');
   const btn = document.getElementById('sendBtn');
+  const chatEl = document.getElementById('chatbox');
   const text = inp.value.trim();
   if (!text) return;
+
   inp.value = '';
   btn.disabled = true;
   btn.innerText = '...';
+
+  chatEl.innerHTML += `<div class="msg-owner">${text}</div><div class="msg-ceo" id="tempThinking">⚡ CHIEF analyzing...</div>`;
+  chatEl.scrollTop = chatEl.scrollHeight;
+
   try {
     await fetch('/api/ceo_chat', {
       method: 'POST',
       headers: {'Content-Type': 'application/json'},
       body: JSON.stringify({message: text})
     });
+    lastChatLen = 0;
     await refresh();
   } finally {
     btn.disabled = false;
