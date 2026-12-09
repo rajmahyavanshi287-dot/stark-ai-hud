@@ -68,7 +68,7 @@ STATE = {
     "auto_tp_price": 0.72,
     "proxy_wallet": PROXY_WALLET,
     "clob_mode": "init",
-    "diagnostic_note": "Connecting to Stark7200 via Data API v2 + CLOB...",
+    "diagnostic_note": "Connecting to Stark7200...",
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -77,13 +77,13 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v10.8 live hai! Polymarket Data API v2 aur CLOB client ke saath Stark7200 sync ho raha hai."
+            "text": "Boss, Stark AI v10.9 live hai! CLOB Collateral signature fix, Excel-style tables, aur live 6-Agent neural animation active hain."
         }
     ],
 }
 
 clob_direct = None
-secure_fallback = None
+active_sig_type = 2
 
 
 def add_log(agent, msg):
@@ -95,14 +95,41 @@ def add_log(agent, msg):
     print(entry, flush=True)
 
 
+def query_clob_balance_for_sig(client_obj, sig_t):
+    if client_obj is None:
+        return 0.0
+    try:
+        from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
+        for params in (
+            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=sig_t),
+            BalanceAllowanceParams(asset_type=AssetType.COLLATERAL),
+        ):
+            try:
+                res = client_obj.get_balance_allowance(params=params)
+                if isinstance(res, dict) and "balance" in res:
+                    raw_b = float(res["balance"])
+                    usd = raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
+                    if usd > 0:
+                        return usd
+            except Exception:
+                continue
+    except Exception as e:
+        add_log("RISK", f"CLOB balance read err: {str(e)[:80]}")
+    return 0.0
+
+
 def init_direct_clob():
-    global clob_direct, secure_fallback
+    global clob_direct, active_sig_type
     if not POLY_PRIVATE_KEY:
         add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
         return
 
     try:
         from py_clob_client.client import ClobClient
+        best_client = None
+        best_sig = 2
+        best_bal = 0.0
+
         for st in (1, 2):
             try:
                 client = ClobClient(
@@ -114,70 +141,41 @@ def init_direct_clob():
                 )
                 creds = client.create_or_derive_api_creds()
                 client.set_api_creds(creds)
-                clob_direct = client
-                STATE["clob_mode"] = f"py-clob-sig{st}"
-                add_log("CHIEF", f"Direct ClobClient OK (sig_type={st}) | Funder: {PROXY_WALLET[:10]}..")
-                b = query_clob_balance_direct()
-                if b > 0:
-                    return
+                bal = query_clob_balance_for_sig(client, st)
+                if bal > best_bal or best_client is None:
+                    best_client = client
+                    best_sig = st
+                    best_bal = bal
+                if bal > 0:
+                    break
             except Exception as e:
-                add_log("RISK", f"ClobClient sig={st} err: {str(e)[:90]}")
+                add_log("RISK", f"ClobClient sig={st} err: {str(e)[:80]}")
+
+        if best_client is not None:
+            clob_direct = best_client
+            active_sig_type = best_sig
+            STATE["clob_mode"] = f"py-clob-sig{best_sig}"
+            add_log("CHIEF", f"Direct ClobClient OK (sig={best_sig}) | Cash=${best_bal:.2f}")
     except Exception as e:
         add_log("RISK", f"py_clob_client import err: {str(e)[:80]}")
-
-    try:
-        from polymarket import SecureClient
-        secure_fallback = SecureClient.create(private_key=POLY_PRIVATE_KEY, wallet=PROXY_WALLET)
-        if clob_direct is None:
-            STATE["clob_mode"] = "secure-fallback"
-    except Exception as e:
-        add_log("RISK", f"SecureClient fallback err: {str(e)[:80]}")
-
-
-def query_clob_balance_direct():
-    if clob_direct is not None:
-        try:
-            from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
-            res = clob_direct.get_balance_allowance(
-                params=BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-            )
-            if isinstance(res, dict) and "balance" in res:
-                raw_b = float(res["balance"])
-                return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-        except Exception as e:
-            add_log("RISK", f"CLOB balance read err: {str(e)[:80]}")
-
-    if secure_fallback is not None:
-        for attr in ("_client", "clob_client", "client"):
-            sub = getattr(secure_fallback, attr, None)
-            if sub and hasattr(sub, "get_balance_allowance"):
-                try:
-                    from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
-                    res = sub.get_balance_allowance(
-                        params=BalanceAllowanceParams(asset_type=AssetType.COLLATERAL)
-                    )
-                    if isinstance(res, dict) and "balance" in res:
-                        raw_b = float(res["balance"])
-                        return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
-                except Exception:
-                    pass
-    return 0.0
 
 
 def extract_v2_list(payload):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        if isinstance(payload.get("data"), list):
-            return payload["data"]
-        if isinstance(payload.get("positions"), list):
-            return payload["positions"]
+        for key in ("data", "positions", "items", "results", "trades"):
+            if isinstance(payload.get(key), list):
+                return payload[key]
     return []
 
 
 def sync_stark7200_portfolio():
-    # 1. CLOB Collateral Cash
-    clob_usd = query_clob_balance_direct()
+    # 1. CLOB Collateral Cash (check active sig_type and fallback sig_type)
+    clob_usd = query_clob_balance_for_sig(clob_direct, active_sig_type)
+    if clob_usd == 0.0 and clob_direct is not None:
+        alt_sig = 1 if active_sig_type == 2 else 2
+        clob_usd = query_clob_balance_for_sig(clob_direct, alt_sig)
 
     # 2. On-chain Polygon USDC.e / USDC check
     clean_addr = PROXY_WALLET[2:].lower().zfill(64)
@@ -206,8 +204,7 @@ def sync_stark7200_portfolio():
 
     cash_usd = max(clob_usd, onchain_usd)
 
-    # 3. Polymarket Data API v2 Total Portfolio Value
-    api_status = ""
+    # 3. Polymarket Data API v2 Portfolio Value
     total_port_val = 0.0
     for val_url in (
         f"https://data-api.polymarket.com/v2/portfolio-value?user={PROXY_WALLET}",
@@ -215,66 +212,78 @@ def sync_stark7200_portfolio():
     ):
         try:
             v_resp = requests.get(val_url, headers=BROWSER_HEADERS, timeout=8)
-            api_status = f"v2val:{v_resp.status_code}"
             if v_resp.status_code == 200:
                 v_json = v_resp.json()
                 if isinstance(v_json, dict):
                     d_obj = v_json.get("data", v_json)
                     if isinstance(d_obj, list) and d_obj:
-                        total_port_val = float(d_obj[0].get("value", 0) or d_obj[0].get("total_value", 0))
+                        total_port_val = float(d_obj[0].get("value") or d_obj[0].get("total_value") or 0)
                     elif isinstance(d_obj, dict):
-                        total_port_val = float(d_obj.get("value", 0) or d_obj.get("total_value", 0))
+                        total_port_val = float(d_obj.get("value") or d_obj.get("total_value") or 0)
                 elif isinstance(v_json, list) and v_json:
-                    total_port_val = float(v_json[0].get("value", 0))
+                    total_port_val = float(v_json[0].get("value") or 0)
                 if total_port_val > 0:
                     break
         except Exception:
             continue
 
-    # 4. Polymarket Data API v2 Open Positions
+    # 4. Polymarket Data API v2 Open Positions (supports all v2 field names)
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
-    for pos_url in (
-        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=OPEN",
-        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET.lower()}&status=OPEN",
-        f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}",
-    ):
-        try:
-            resp = requests.get(pos_url, headers=BROWSER_HEADERS, timeout=8)
-            api_status += f" v2pos:{resp.status_code}"
-            if resp.status_code == 200:
-                items = extract_v2_list(resp.json())
-                if items:
-                    for item in items:
-                        asset_id = str(item.get("asset") or item.get("asset_id") or item.get("token_id") or "")
-                        size = float(item.get("size") or item.get("shares") or 0)
-                        if not asset_id or size <= 0 or asset_id in seen_tokens:
-                            continue
-                        avg_price = float(item.get("avgPrice") or item.get("avg_price") or 0.15)
-                        cur_price = float(item.get("curPrice") or item.get("cur_price") or avg_price)
-                        title = str(item.get("title") or item.get("question") or "Active Position")[:46]
-                        stake = round(size * avg_price, 2)
-                        cur_val = round(float(item.get("currentValue") or item.get("current_value") or (size * cur_price)), 2)
-                        pnl = round(float(item.get("cashPnl") or item.get("cash_pnl") or ((cur_price - avg_price) * size)), 2)
-                        positions_val += cur_val
-                        combined_active.append(
-                            {
-                                "token_id": asset_id,
-                                "status_tag": "FILLED",
-                                "market": title,
-                                "entry_price": round(avg_price, 2),
-                                "current_price": round(cur_price, 2),
-                                "shares": round(size, 2),
-                                "stake": stake,
-                                "target": STATE["auto_tp_price"],
-                                "unrealized_pnl": pnl,
-                            }
-                        )
-                        seen_tokens.add(asset_id)
-                    break
-        except Exception as e:
-            api_status += f" err:{str(e)[:20]}"
+    try:
+        resp = requests.get(
+            f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=OPEN",
+            headers=BROWSER_HEADERS,
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            items = extract_v2_list(resp.json())
+            for item in items:
+                asset_id = str(
+                    item.get("asset")
+                    or item.get("asset_id")
+                    or item.get("token_id")
+                    or item.get("condition_id")
+                    or ""
+                )
+                size = float(
+                    item.get("size")
+                    or item.get("quantity")
+                    or item.get("current_size")
+                    or item.get("shares")
+                    or item.get("balance")
+                    or 0
+                )
+                if not asset_id or size <= 0 or asset_id in seen_tokens:
+                    continue
+                avg_price = float(item.get("avgPrice") or item.get("avg_price") or item.get("entry_price") or 0.15)
+                cur_price = float(item.get("curPrice") or item.get("cur_price") or item.get("current_price") or avg_price)
+                title = str(item.get("title") or item.get("question") or item.get("market_slug") or "Active Position")[:46]
+                outcome = str(item.get("outcome") or "")
+                if outcome:
+                    title = f"{title[:36]} ({outcome})"
+                stake = round(size * avg_price, 2)
+                cur_val = round(float(item.get("currentValue") or item.get("current_value") or (size * cur_price)), 2)
+                pnl = round(float(item.get("cashPnl") or item.get("cash_pnl") or ((cur_price - avg_price) * size)), 2)
+                positions_val += cur_val
+                combined_active.append(
+                    {
+                        "token_id": asset_id,
+                        "status_tag": "FILLED",
+                        "market": title,
+                        "shares": round(size, 1),
+                        "entry_price": round(avg_price, 2),
+                        "current_price": round(cur_price, 2),
+                        "stake": stake,
+                        "value": cur_val,
+                        "target": STATE["auto_tp_price"],
+                        "unrealized_pnl": pnl,
+                    }
+                )
+                seen_tokens.add(asset_id)
+    except Exception as e:
+        add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
     # 5. Open Limit Orders from CLOB
     if clob_direct is not None:
@@ -295,10 +304,11 @@ def sync_stark7200_portfolio():
                                 "token_id": oid,
                                 "status_tag": "OPEN ORDER",
                                 "market": f"Limit Order ({oid[:10]}...)",
+                                "shares": round(size, 1),
                                 "entry_price": round(price, 2),
                                 "current_price": round(price, 2),
-                                "shares": round(size, 2),
                                 "stake": locked_val,
+                                "value": locked_val,
                                 "target": STATE["auto_tp_price"],
                                 "unrealized_pnl": 0.0,
                             }
@@ -307,19 +317,19 @@ def sync_stark7200_portfolio():
         except Exception:
             pass
 
-    if cash_usd == 0.0 and total_port_val > positions_val:
-        cash_usd = round(total_port_val - positions_val, 2)
+    if positions_val == 0.0 and total_port_val > 0:
+        positions_val = total_port_val
 
     STATE["treasury_pusd"] = round(cash_usd, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["active_positions"] = combined_active
     STATE["balance_synced"] = True
     STATE["diagnostic_note"] = (
-        f"Stark7200 ({STATE['clob_mode']} | {api_status.strip()}) | "
-        f"CLOB=${clob_usd:.2f} | OnChain=${onchain_usd:.2f} | Pos=${positions_val:.2f} | ValAPI=${total_port_val:.2f}"
+        f"Stark7200 ({STATE['clob_mode']}) | Free Cash=${cash_usd:.2f} | "
+        f"Active Positions=${positions_val:.2f} | Total Account=${round(cash_usd + positions_val, 2):.2f}"
     )
 
-    # 6. Data API v2 Closed Positions & Trades History
+    # 6. Closed Positions & Trades History
     for hist_url in (
         f"https://data-api.polymarket.com/v2/positions?user={PROXY_WALLET}&status=CLOSED",
         f"https://data-api.polymarket.com/v2/trades?user={PROXY_WALLET}&limit=20",
@@ -370,15 +380,7 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
         )
         signed = clob_direct.create_order(order_args)
         return clob_direct.post_order(signed, OrderType.GTC)
-
-    if secure_fallback is not None:
-        price_dec = Decimal(str(round(price_float, 2)))
-        size_dec = Decimal(str(round(size_float, 2)))
-        if hasattr(secure_fallback, "place_limit_order"):
-            return secure_fallback.place_limit_order(
-                asset_id=asset_id, side=side_str, price=price_dec, size=size_dec
-            )
-    raise RuntimeError("No active CLOB order client available")
+    raise RuntimeError("Direct CLOB client not initialized")
 
 
 def call_gemini_brain(system_prompt, contents, max_tokens=300):
@@ -535,6 +537,7 @@ def agent_update_models_and_metar():
 
 
 def evaluate_weather_edge(question, yes_price):
+    add_log("MODELS", f"Evaluating model consensus for: {question[:36]}...")
     q_low = question.lower()
     base_conf = 0.72
     matched_city = "Global"
@@ -548,6 +551,7 @@ def evaluate_weather_edge(question, yes_price):
 
 
 def agent_risk_and_size(yes_price, ai_conf, ev):
+    add_log("RISK", f"Checking EV +{ev}x & Conf {int(ai_conf*100)}% against safety rules...")
     min_conf_req = STATE["min_confidence"]
     min_ev_req = STATE["min_ev"]
     if ai_conf < min_conf_req:
@@ -555,6 +559,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
     if ev < min_ev_req:
         return False, 0.0, f"EV +{ev}x < +{min_ev_req}x"
 
+    add_log("SIZE", "Calculating Kelly-sprint position stake...")
     bal = STATE["treasury_pusd"]
     tgt = STATE["target_floor"]
     if bal >= tgt:
@@ -578,7 +583,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v10.8 (Data API v2 + Direct CLOB) started.")
+    add_log("CHIEF", "Stark AI v10.9 (CLOB Signature Fix + Excel Grid + Animated Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     add_log("CHIEF", f"Portfolio Sync: {STATE['diagnostic_note']}")
@@ -597,7 +602,7 @@ def stark_ai_worker():
                 weather_markets = agent_scan_weather_markets()
                 candidates = 0
                 if (
-                    (clob_direct is not None or secure_fallback is not None)
+                    clob_direct is not None
                     and LIVE_TRADING
                     and len(STATE["active_positions"]) < 5
                     and STATE["treasury_pusd"] >= 0.50
@@ -637,14 +642,14 @@ def stark_ai_worker():
             except Exception as e:
                 add_log("RISK", f"Cycle error: {str(e)[:140]}")
 
-        time.sleep(30)
+        time.sleep(25)
 
 
 DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v10.8 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v10.9 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -654,18 +659,69 @@ DASHBOARD_HTML = """
     .kpi small { color:#94a3b8; font-size:11px; display:block; }
     .kpi strong { font-size:17px; color:#f8fafc; }
     .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; word-break:break-all; }
-    .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
+    .main-grid { display:grid; grid-template-columns: 1fr 1.6fr 1fr; gap:14px; margin-top:14px; }
     .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
     h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
-    table { width:100%; border-collapse:collapse; font-size:11.5px; }
-    th, td { text-align:left; padding:6px 5px; border-bottom:1px solid #1e293b; }
-    th { color:#94a3b8; font-size:10px; }
-    .pos { color:#34d399; font-weight:bold; } .neg { color:#f87171; font-weight:bold; }
-    .pill-open { background:#064e3b; color:#34d399; padding:2px 6px; border-radius:3px; font-size:10px; }
-    .pill-closed { background:#1e293b; color:#94a3b8; padding:2px 6px; border-radius:3px; font-size:10px; }
+
+    /* EXCEL-STYLE SPREADSHEET TABLE */
+    .excel-wrap { overflow-x:auto; border:1px solid #334155; border-radius:4px; background:#050b16; }
+    .excel-table { width:100%; border-collapse:collapse; font-family:'Segoe UI', Tahoma, sans-serif; font-size:12px; }
+    .excel-table thead th {
+      background:#162238; color:#93c5fd; font-weight:700; font-size:11px;
+      text-transform:uppercase; letter-spacing:0.5px; padding:8px 10px;
+      border:1px solid #334155; white-space:nowrap;
+    }
+    .excel-table tbody td {
+      padding:7px 10px; border:1px solid #263349; color:#e2e8f0; vertical-align:middle;
+    }
+    .excel-table tbody tr:nth-child(even) { background:#0a1324; }
+    .excel-table tbody tr:hover { background:#13233f; }
+    .num { text-align:right; font-family:'Courier New', monospace; font-weight:600; white-space:nowrap; }
+    .pos { color:#34d399; font-weight:bold; }
+    .neg { color:#f87171; font-weight:bold; }
+    .pill-open { background:#064e3b; color:#34d399; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
+    .pill-closed { background:#1e293b; color:#cbd5e1; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
+
+    /* 6-AGENT NEURAL ANIMATIONS */
+    @keyframes dashFlow {
+      to { stroke-dashoffset: -24; }
+    }
+    @keyframes corePulse {
+      0%, 100% { transform: scale(1); filter: drop-shadow(0 0 4px rgba(56,189,248,0.4)); }
+      50% { transform: scale(1.06); filter: drop-shadow(0 0 12px rgba(52,211,153,0.9)); }
+    }
+    @keyframes ringRotate {
+      from { transform: rotate(0deg); }
+      to { transform: rotate(360deg); }
+    }
+    .neural-line {
+      stroke-dasharray: 6 6;
+      animation: dashFlow 1.2s linear infinite;
+      opacity: 0.55;
+    }
+    .neural-line.active-beam {
+      stroke-width: 3.2;
+      opacity: 1;
+      animation: dashFlow 0.55s linear infinite;
+      filter: drop-shadow(0 0 6px currentColor);
+    }
+    .agent-node {
+      transform-box: fill-box;
+      transform-origin: center;
+      transition: all 0.3s ease;
+    }
+    .agent-node.node-active {
+      animation: corePulse 1.3s ease-in-out infinite;
+    }
+    .orbit-ring {
+      transform-box: fill-box;
+      transform-origin: center;
+      animation: ringRotate 18s linear infinite;
+    }
+
     button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
-    .logbox { height:180px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
-    .chatbox { height:350px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
+    .logbox { height:165px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
+    .chatbox { height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
     .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
     .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; white-space:pre-wrap; }
     .chat-input { display:flex; gap:6px; }
@@ -674,7 +730,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v10.9</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
@@ -692,41 +748,67 @@ DASHBOARD_HTML = """
   <div class="main-grid">
     <div class="card">
       <h3>⬡ 6-AGENT NEURAL CORE</h3>
-      <svg viewBox="0 0 320 310" width="100%" height="260">
+      <svg viewBox="0 0 320 310" width="100%" height="265">
+        <circle class="orbit-ring" cx="160" cy="155" r="126" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 8"/>
         <polygon points="160,25 272,90 272,220 160,285 48,220 48,90" fill="none" stroke="#1e293b" stroke-width="1.5"/>
-        <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8"/>
-        <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8"/>
-        <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8"/>
-        <line x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="1.8"/>
-        <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8"/>
-        <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8"/>
-        <g id="node-SCAN"><polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/><text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text></g>
-        <g id="node-MODELS"><polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/><text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text></g>
-        <g id="node-RISK"><polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/><text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text></g>
-        <g id="node-FILLS"><polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/><text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text></g>
-        <g id="node-SIZE"><polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/><text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text></g>
-        <g id="node-METAR"><polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text></g>
-        <g id="node-CHIEF"><polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
+        <line id="beam-SCAN" class="neural-line" x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="2"/>
+        <line id="beam-MODELS" class="neural-line" x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="2"/>
+        <line id="beam-RISK" class="neural-line" x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="2"/>
+        <line id="beam-FILLS" class="neural-line" x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="2"/>
+        <line id="beam-SIZE" class="neural-line" x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="2"/>
+        <line id="beam-METAR" class="neural-line" x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="2"/>
+
+        <g id="node-SCAN" class="agent-node"><polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/><text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text></g>
+        <g id="node-MODELS" class="agent-node"><polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/><text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text></g>
+        <g id="node-RISK" class="agent-node"><polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/><text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text></g>
+        <g id="node-FILLS" class="agent-node"><polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/><text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text></g>
+        <g id="node-SIZE" class="agent-node"><polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/><text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text></g>
+        <g id="node-METAR" class="agent-node"><polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text></g>
+        <g id="node-CHIEF" class="agent-node node-active"><polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
       </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px;">
+      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:6px; border-radius:4px; border:1px solid #1e293b;">
         ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
       </div>
     </div>
 
     <div class="card">
       <h3>🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
-      <table>
-        <thead><tr><th>Status</th><th>Market</th><th>Entry</th><th>Now</th><th>TP</th><th>Live PnL</th></tr></thead>
-        <tbody id="activeTable"><tr><td colspan="6">Syncing...</td></tr></tbody>
-      </table>
+      <div class="excel-wrap">
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Market</th>
+              <th style="text-align:right;">Shares</th>
+              <th style="text-align:right;">Entry</th>
+              <th style="text-align:right;">Now</th>
+              <th style="text-align:right;">Value</th>
+              <th style="text-align:right;">TP</th>
+              <th style="text-align:right;">Live PnL</th>
+            </tr>
+          </thead>
+          <tbody id="activeTable"><tr><td colspan="8">Syncing...</td></tr></tbody>
+        </table>
+      </div>
 
-      <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
-      <table>
-        <thead><tr><th>Status</th><th>Market</th><th>Entry → Exit</th><th>Stake</th><th>Realized PnL</th></tr></thead>
-        <tbody id="closedTable"><tr><td colspan="5">No closed trades yet.</td></tr></tbody>
-      </table>
+      <h3 style="margin-top:16px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
+      <div class="excel-wrap">
+        <table class="excel-table">
+          <thead>
+            <tr>
+              <th>Status</th>
+              <th>Market</th>
+              <th style="text-align:right;">Entry</th>
+              <th style="text-align:right;">Exit</th>
+              <th style="text-align:right;">Stake</th>
+              <th style="text-align:right;">Realized PnL</th>
+            </tr>
+          </thead>
+          <tbody id="closedTable"><tr><td colspan="6">No closed trades yet.</td></tr></tbody>
+        </table>
+      </div>
 
-      <h3 style="margin-top:14px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
+      <h3 style="margin-top:16px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
       <div class="logbox" id="logs"></div>
     </div>
 
@@ -742,6 +824,30 @@ DASHBOARD_HTML = """
 
 <script>
 let lastChatLen = 0;
+const AGENTS = ['SCAN', 'MODELS', 'RISK', 'FILLS', 'SIZE', 'METAR', 'CHIEF'];
+let visualCycleIdx = 0;
+
+function highlightAgentVisual(activeName) {
+  AGENTS.forEach(a => {
+    const node = document.getElementById('node-' + a);
+    const beam = document.getElementById('beam-' + a);
+    if (node) {
+      if (a === activeName || a === 'CHIEF') node.classList.add('node-active');
+      else node.classList.remove('node-active');
+    }
+    if (beam) {
+      if (a === activeName) beam.classList.add('active-beam');
+      else beam.classList.remove('active-beam');
+    }
+  });
+}
+
+// Smooth visual neural pulse across the 6 agents between backend polls
+setInterval(() => {
+  const pulseAgent = AGENTS[visualCycleIdx % AGENTS.length];
+  visualCycleIdx++;
+  highlightAgentVisual(pulseAgent);
+}, 1400);
 
 async function refresh() {
   const res = await fetch('/api/state');
@@ -752,6 +858,8 @@ async function refresh() {
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
   document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
   document.getElementById('activeAgentLabel').innerText = d.active_agent;
+  highlightAgentVisual(d.active_agent);
+
   document.getElementById('openCount').innerText = d.active_positions.length;
   document.getElementById('closedCount').innerText = d.closed_trades.length;
 
@@ -760,21 +868,24 @@ async function refresh() {
     <tr>
       <td><span class="pill-open">${p.status_tag || 'OPEN'}</span></td>
       <td>${p.market}</td>
-      <td>$${p.entry_price.toFixed(2)}</td>
-      <td>$${p.current_price.toFixed(2)}</td>
-      <td>$${p.target.toFixed(2)}</td>
-      <td class="${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="6">Scanning weather markets for qualifying entry...</td></tr>';
+      <td class="num">${(p.shares || 0).toFixed(1)}</td>
+      <td class="num">$${p.entry_price.toFixed(2)}</td>
+      <td class="num">$${p.current_price.toFixed(2)}</td>
+      <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
+      <td class="num">$${p.target.toFixed(2)}</td>
+      <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying entry...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
     <tr>
       <td><span class="pill-closed">CLOSED</span></td>
       <td>${t.market}</td>
-      <td>$${t.entry.toFixed(2)} → $${t.exit.toFixed(2)}</td>
-      <td>$${t.stake.toFixed(2)}</td>
-      <td class="${t.pnl >= 0 ? 'pos' : 'neg'}">$${t.pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="5">No closed trades yet.</td></tr>';
+      <td class="num">$${t.entry.toFixed(2)}</td>
+      <td class="num">$${t.exit.toFixed(2)}</td>
+      <td class="num">$${t.stake.toFixed(2)}</td>
+      <td class="num ${t.pnl >= 0 ? 'pos' : 'neg'}">${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}</td>
+    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center; color:#94a3b8;">No closed trades yet.</td></tr>';
 
   document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
 
