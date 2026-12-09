@@ -86,13 +86,14 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v11.3 live hai! Magic Proxy (sig=1) locked hai aur $43.40 cash sync ke saath ab CEO live weather trades execute karega."
+            "text": "Boss, Stark AI v11.4 live hai! CLOB V2 SDK (order version 2) active ho gaya hai — ab live weather trades execute honge."
         }
     ],
 }
 
 clob_direct = None
 active_sig_type = 1
+clob_sdk_ver = "none"
 
 
 def add_log(agent, msg):
@@ -125,14 +126,25 @@ def get_signer_address():
         return ""
 
 
+def load_clob_sdk():
+    try:
+        from py_clob_client_v2.client import ClobClient
+        from py_clob_client_v2.clob_types import OrderArgs, OrderType, BalanceAllowanceParams, AssetType
+        return "v2", ClobClient, OrderArgs, OrderType, BalanceAllowanceParams, AssetType
+    except Exception:
+        from py_clob_client.client import ClobClient
+        from py_clob_client.clob_types import OrderArgs, OrderType, BalanceAllowanceParams, AssetType
+        return "v1", ClobClient, OrderArgs, OrderType, BalanceAllowanceParams, AssetType
+
+
 def query_clob_balance_all_modes():
     if clob_direct is None:
         return 0.0, STATE.get("clob_mode") or "no_client"
     diag_bits = []
     best_usd = 0.0
     try:
-        from py_clob_client.clob_types import BalanceAllowanceParams, AssetType
-        for st in (1, 2, 0):
+        _, _, _, _, BalanceAllowanceParams, AssetType = load_clob_sdk()
+        for st in (1, 3, 2, 0):
             try:
                 p = BalanceAllowanceParams(asset_type=AssetType.COLLATERAL, signature_type=st)
                 try:
@@ -147,14 +159,14 @@ def query_clob_balance_all_modes():
                     if usd > best_usd:
                         best_usd = usd
             except Exception as e:
-                diag_bits.append(f"s{st}err:{str(e)[:20]}")
+                diag_bits.append(f"s{st}err:{str(e)[:18]}")
     except Exception as e:
         diag_bits.append(f"err:{str(e)[:25]}")
     return best_usd, ",".join(diag_bits) if diag_bits else "0"
 
 
 def init_direct_clob():
-    global clob_direct, active_sig_type
+    global clob_direct, active_sig_type, clob_sdk_ver
     get_signer_address()
     if not POLY_PRIVATE_KEY:
         STATE["clob_mode"] = "missing_key"
@@ -162,10 +174,10 @@ def init_direct_clob():
         return
 
     try:
-        from py_clob_client.client import ClobClient
+        sdk_ver, ClobClient, _, _, _, _ = load_clob_sdk()
+        clob_sdk_ver = sdk_ver
         last_err = ""
-        # Always prioritize signature_type=1 (Magic/Email Proxy) first
-        for st in (1, 2, 0):
+        for st in (1, 3, 2, 0):
             try:
                 client = ClobClient(
                     host="https://clob.polymarket.com",
@@ -174,22 +186,25 @@ def init_direct_clob():
                     signature_type=st,
                     funder=PROXY_WALLET if st != 0 else None,
                 )
-                creds = client.create_or_derive_api_creds()
+                if hasattr(client, "create_or_derive_api_key"):
+                    creds = client.create_or_derive_api_key()
+                else:
+                    creds = client.create_or_derive_api_creds()
                 client.set_api_creds(creds)
                 clob_direct = client
                 active_sig_type = st
-                STATE["clob_mode"] = f"py-clob-sig{st}"
+                STATE["clob_mode"] = f"clob-{sdk_ver}-sig{st}"
                 bal, _ = query_clob_balance_all_modes()
-                add_log("CHIEF", f"Direct ClobClient OK (sig={st}) | CLOB=${bal:.2f}")
+                add_log("CHIEF", f"Direct ClobClient {sdk_ver} OK (sig={st}) | CLOB=${bal:.2f}")
                 return
             except Exception as e:
                 last_err = f"s{st}:{str(e)[:45]}"
-                add_log("RISK", f"ClobClient sig={st} err: {str(e)[:80]}")
+                add_log("RISK", f"ClobClient {sdk_ver} sig={st} err: {str(e)[:80]}")
         if clob_direct is None:
             STATE["clob_mode"] = f"err({last_err})" if last_err else "no_client"
     except Exception as e:
         STATE["clob_mode"] = f"imp_err({str(e)[:40]})"
-        add_log("RISK", f"py_clob_client import err: {str(e)[:80]}")
+        add_log("RISK", f"clob_client import err: {str(e)[:80]}")
 
 
 def extract_v2_list(payload):
@@ -370,8 +385,8 @@ def sync_stark7200_portfolio():
     STATE["balance_synced"] = True
     signer_short = f"{STATE['signer_wallet'][:8]}.." if STATE.get("signer_wallet") else "none"
     STATE["diagnostic_note"] = (
-        f"Stark7200(sig={signer_short}|st={active_sig_type}) | Cash({cash_source})=${cash_usd:.2f} | "
-        f"Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
+        f"Stark7200(sig={signer_short}|sdk={clob_sdk_ver}|st={active_sig_type}) | "
+        f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${STATE['total_equity_usd']:.2f}"
     )
 
     # 6. Clean Deduplicated Closed Positions
@@ -552,8 +567,11 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
 
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float):
     if clob_direct is not None:
-        from py_clob_client.clob_types import OrderArgs, OrderType
-        from py_clob_client.order_builder.constants import BUY, SELL
+        _, _, OrderArgs, OrderType, _, _ = load_clob_sdk()
+        try:
+            from py_clob_client_v2.order_builder.constants import BUY, SELL
+        except Exception:
+            from py_clob_client.order_builder.constants import BUY, SELL
         side_const = BUY if side_str.upper() == "BUY" else SELL
         order_args = OrderArgs(
             price=round(price_float, 2),
@@ -767,7 +785,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark AI v11.3 (Magic Proxy sig=1 + Active Order Engine) started.")
+    add_log("CHIEF", "Stark AI v11.4 (CLOB V2 Order Engine + 6-Agent Core) started.")
     init_direct_clob()
     sync_stark7200_portfolio()
     push_activity(
@@ -859,7 +877,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v11.3 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v11.4 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -873,7 +891,6 @@ DASHBOARD_HTML = """
     .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
     h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
 
-    /* EXCEL-STYLE SPREADSHEET TABLE */
     .excel-wrap { overflow-x:auto; border:1px solid #334155; border-radius:4px; background:#050b16; }
     .excel-table { width:100%; border-collapse:collapse; font-family:'Segoe UI', Tahoma, sans-serif; font-size:12px; }
     .excel-table thead th {
@@ -892,7 +909,6 @@ DASHBOARD_HTML = """
     .pill-open { background:#064e3b; color:#34d399; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
     .pill-closed { background:#1e293b; color:#cbd5e1; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
 
-    /* METAMASK DEPOSIT & WITHDRAWAL VAULT */
     .vault-box { background:#060d1b; border:1px solid #1e3a5f; border-radius:6px; padding:10px; margin-top:12px; }
     .vault-tabs { display:flex; gap:6px; margin-bottom:10px; }
     .vtab { flex:1; background:#0f172a; color:#94a3b8; border:1px solid #334155; padding:6px; border-radius:4px; cursor:pointer; font-weight:bold; font-size:11px; }
@@ -900,12 +916,10 @@ DASHBOARD_HTML = """
     .addr-pill { background:#030712; border:1px dashed #fb923c; color:#fde68a; padding:7px; border-radius:4px; font-size:11px; word-break:break-all; margin:6px 0; }
     .w-input { width:100%; box-sizing:border-box; background:#030712; border:1px solid #334155; color:#f8fafc; padding:7px; border-radius:4px; font-family:inherit; font-size:11.5px; margin-bottom:7px; }
 
-    /* LIVE ACTIVITY FEED */
     .act-list { max-height:175px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
     .act-item { background:#060e1f; border:1px solid #1e293b; border-left:3px solid #34d399; padding:6px 8px; border-radius:4px; font-size:11px; }
     .act-item small { color:#64748b; display:block; font-size:10px; }
 
-    /* 6-AGENT NEURAL ANIMATIONS */
     @keyframes dashFlow { to { stroke-dashoffset: -24; } }
     @keyframes corePulse {
       0%, 100% { transform: scale(1); filter: drop-shadow(0 0 4px rgba(56,189,248,0.4)); }
@@ -930,7 +944,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v11.3</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v11.4</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -966,355 +980,4 @@ DASHBOARD_HTML = """
         <g id="node-METAR" class="agent-node"><polygon points="75,63 96,75 96,99 75,111 54,99 54,75" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="75" y="90" fill="#f59e0b" font-size="8.5" text-anchor="middle" font-weight="bold">METAR</text></g>
         <g id="node-CHIEF" class="agent-node node-active"><polygon points="160,98 192,116 192,154 160,172 128,154 128,116" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="132" fill="#f8fafc" font-size="10.5" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="144" fill="#34d399" font-size="8" text-anchor="middle">CEO CORE</text></g>
       </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px; border:1px solid #1e293b;">
-        ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
-      </div>
-
-      <div class="vault-box">
-        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 METAMASK DEPOSIT & WITHDRAW (POLYGON)</h3>
-        <div class="vault-tabs">
-          <button id="tabDep" class="vtab active" onclick="switchVaultTab('dep')">⬇ Deposit from MetaMask</button>
-          <button id="tabWit" class="vtab" onclick="switchVaultTab('wit')">⬆ Withdraw to MetaMask</button>
-        </div>
-
-        <div id="panelDep">
-          <div style="font-size:11px; color:#94a3b8;">Apne <strong style="color:#fb923c;">MetaMask (Polygon Network)</strong> se is Polymarket Vault address par USDC / USDC.e bhejein:</div>
-          <div class="addr-pill" id="depAddr">0x21a658a1fd39a2c19353d642db9bc39815505494</div>
-          <div style="display:flex; gap:8px; align-items:center;">
-            <img src="https://api.qrserver.com/v1/create-qr-code/?size=74x74&data=0x21a658a1fd39a2c19353d642db9bc39815505494" alt="QR" style="border-radius:4px; border:1px solid #334155;"/>
-            <div style="flex:1;">
-              <button style="width:100%; margin-bottom:5px; background:#ea580c;" onclick="copyDepositAddr()">📋 Copy Vault Address</button>
-              <div id="copyStatus" style="font-size:10.5px; color:#34d399;"></div>
-            </div>
-          </div>
-        </div>
-
-        <div id="panelWit" style="display:none;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-            <span style="font-size:10.5px; color:#94a3b8;">Target MetaMask Address:</span>
-            <button type="button" style="padding:3px 7px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use My MetaMask</button>
-          </div>
-          <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address (Polygon)..." />
-          <div style="display:flex; gap:6px;">
-            <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1;" />
-            <select class="w-input" id="witTok" style="width:95px;">
-              <option value="USDC.e">USDC.e</option>
-              <option value="USDC">USDC</option>
-            </select>
-          </div>
-          <button style="width:100%; background:#ea580c;" onclick="submitWithdraw()">🦊 Withdraw to MetaMask</button>
-          <div id="witStatus" style="font-size:10.5px; color:#fde68a; margin-top:5px; word-break:break-all;"></div>
-        </div>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3>📡 LIVE WALLET & BOT DECISION ACTIVITY</h3>
-      <div class="act-list" id="activityFeed">
-        <div class="act-item">Syncing live wallet & market activity...</div>
-      </div>
-
-      <h3 style="margin-top:14px;">🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
-      <div class="excel-wrap">
-        <table class="excel-table">
-          <thead>
-            <tr>
-              <th>Status</th>
-              <th>Market</th>
-              <th style="text-align:right;">Shares</th>
-              <th style="text-align:right;">Entry</th>
-              <th style="text-align:right;">Now</th>
-              <th style="text-align:right;">Value</th>
-              <th style="text-align:right;">TP</th>
-              <th style="text-align:right;">Live PnL</th>
-            </tr>
-          </thead>
-          <tbody id="activeTable"><tr><td colspan="8">Syncing...</td></tr></tbody>
-        </table>
-      </div>
-
-      <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
-      <div class="excel-wrap">
-        <table class="excel-table">
-          <thead>
-            <tr>
-              <th>Status</th>
-              <th>Market</th>
-              <th style="text-align:right;">Entry</th>
-              <th style="text-align:right;">Exit</th>
-              <th style="text-align:right;">Stake</th>
-              <th style="text-align:right;">Realized PnL</th>
-            </tr>
-          </thead>
-          <tbody id="closedTable"><tr><td colspan="6">No closed trades yet.</td></tr></tbody>
-        </table>
-      </div>
-
-      <h3 style="margin-top:14px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
-      <div class="logbox" id="logs"></div>
-    </div>
-
-    <div class="card">
-      <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
-      <div class="chatbox" id="chatbox"></div>
-      <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="CHIEF CEO se baat karein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
-        <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
-      </div>
-    </div>
-  </div>
-
-<script>
-let lastChatLen = 0;
-let mySignerAddr = '';
-const AGENTS = ['SCAN', 'MODELS', 'RISK', 'FILLS', 'SIZE', 'METAR', 'CHIEF'];
-let visualCycleIdx = 0;
-
-function switchVaultTab(tab) {
-  document.getElementById('panelDep').style.display = tab === 'dep' ? 'block' : 'none';
-  document.getElementById('panelWit').style.display = tab === 'wit' ? 'block' : 'none';
-  document.getElementById('tabDep').classList.toggle('active', tab === 'dep');
-  document.getElementById('tabWit').classList.toggle('active', tab === 'wit');
-}
-
-function copyDepositAddr() {
-  const addr = document.getElementById('depAddr').innerText.trim();
-  navigator.clipboard.writeText(addr);
-  document.getElementById('copyStatus').innerText = '✅ Copied! MetaMask (Polygon) se USDC bhejein.';
-}
-
-async function fillMyMetaMask() {
-  if (window.ethereum) {
-    try {
-      const accounts = await window.ethereum.request({ method: 'eth_requestAccounts' });
-      if (accounts && accounts[0]) {
-        document.getElementById('witTo').value = accounts[0];
-        return;
-      }
-    } catch (e) {}
-  }
-  if (mySignerAddr) {
-    document.getElementById('witTo').value = mySignerAddr;
-  }
-}
-
-async function submitWithdraw() {
-  const to = document.getElementById('witTo').value.trim();
-  const amt = parseFloat(document.getElementById('witAmt').value || '0');
-  const tok = document.getElementById('witTok').value;
-  const st = document.getElementById('witStatus');
-  st.innerText = '⏳ MetaMask address par Polygon USDC transfer bhej rahe hain...';
-  const res = await fetch('/api/withdraw', {
-    method: 'POST',
-    headers: {'Content-Type': 'application/json'},
-    body: JSON.stringify({to, amount: amt, token: tok})
-  });
-  const d = await res.json();
-  st.innerText = d.ok ? ('✅ Sent to MetaMask! ' + d.message) : ('❌ ' + d.message);
-  await refresh();
-}
-
-async function forceSyncNow() {
-  const btn = document.getElementById('syncBtn');
-  btn.disabled = true;
-  btn.innerText = '⏳ Syncing...';
-  try {
-    await fetch('/api/sync_now', {method: 'POST'});
-    await refresh();
-    btn.innerText = '✅ Synced!';
-  } catch (e) {
-    btn.innerText = '❌ Sync Error';
-  } finally {
-    setTimeout(() => {
-      btn.disabled = false;
-      btn.innerText = '🔄 Sync Wallet Now';
-    }, 1500);
-  }
-}
-
-function highlightAgentVisual(activeName) {
-  AGENTS.forEach(a => {
-    const node = document.getElementById('node-' + a);
-    const beam = document.getElementById('beam-' + a);
-    if (node) {
-      if (a === activeName || a === 'CHIEF') node.classList.add('node-active');
-      else node.classList.remove('node-active');
-    }
-    if (beam) {
-      if (a === activeName) beam.classList.add('active-beam');
-      else beam.classList.remove('active-beam');
-    }
-  });
-}
-
-setInterval(() => {
-  const pulseAgent = AGENTS[visualCycleIdx % AGENTS.length];
-  visualCycleIdx++;
-  highlightAgentVisual(pulseAgent);
-}, 1400);
-
-async function refresh() {
-  const res = await fetch('/api/state');
-  const d = await res.json();
-  if (d.signer_wallet) mySignerAddr = d.signer_wallet;
-  document.getElementById('status').innerText = d.status;
-  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
-  document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
-  document.getElementById('totalEquity').innerText = `$${(d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd)).toFixed(2)}`;
-  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
-  document.getElementById('activeAgentLabel').innerText = d.active_agent;
-  highlightAgentVisual(d.active_agent);
-
-  const af = document.getElementById('activityFeed');
-  if (d.live_activity_feed && d.live_activity_feed.length) {
-    af.innerHTML = d.live_activity_feed.map(item => `
-      <div class="act-item">
-        <small>${item.time} • <strong>${item.badge}</strong></small>
-        <strong>${item.title}</strong>
-        <div style="color:#94a3b8; font-size:10.5px;">${item.detail}</div>
-      </div>`).join('');
-  }
-
-  document.getElementById('openCount').innerText = d.active_positions.length;
-  document.getElementById('closedCount').innerText = d.closed_trades.length;
-
-  const ab = document.getElementById('activeTable');
-  ab.innerHTML = d.active_positions.length ? d.active_positions.map(p => `
-    <tr>
-      <td><span class="pill-open">${p.status_tag || 'OPEN'}</span></td>
-      <td>${p.market}</td>
-      <td class="num">${(p.shares || 0).toFixed(1)}</td>
-      <td class="num">$${p.entry_price.toFixed(2)}</td>
-      <td class="num">$${p.current_price.toFixed(2)}</td>
-      <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
-      <td class="num">$${p.target.toFixed(2)}</td>
-      <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for qualifying entry...</td></tr>';
-
-  const cb = document.getElementById('closedTable');
-  cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
-    <tr>
-      <td><span class="pill-closed">CLOSED</span></td>
-      <td>${t.market}</td>
-      <td class="num">$${t.entry.toFixed(2)}</td>
-      <td class="num">$${t.exit.toFixed(2)}</td>
-      <td class="num">$${t.stake.toFixed(2)}</td>
-      <td class="num ${t.pnl >= 0 ? 'pos' : 'neg'}">${t.pnl >= 0 ? '+' : ''}$${t.pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="6" style="text-align:center; color:#94a3b8;">No closed trades yet.</td></tr>';
-
-  document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-
-  if (d.ceo_chat.length !== lastChatLen) {
-    lastChatLen = d.ceo_chat.length;
-    const chatEl = document.getElementById('chatbox');
-    chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
-    chatEl.scrollTop = chatEl.scrollHeight;
-  }
-}
-
-async function sendCeoCmd() {
-  const inp = document.getElementById('ceoInput');
-  const btn = document.getElementById('sendBtn');
-  const chatEl = document.getElementById('chatbox');
-  const text = inp.value.trim();
-  if (!text) return;
-
-  inp.value = '';
-  btn.disabled = true;
-  btn.innerText = '...';
-
-  chatEl.innerHTML += `<div class="msg-owner">${text}</div><div class="msg-ceo" id="tempThinking">⚡ CHIEF analyzing...</div>`;
-  chatEl.scrollTop = chatEl.scrollHeight;
-
-  try {
-    await fetch('/api/ceo_chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text})
-    });
-    lastChatLen = 0;
-    await refresh();
-  } finally {
-    btn.disabled = false;
-    btn.innerText = 'Send';
-  }
-}
-
-setInterval(refresh, 3500);
-refresh();
-</script>
-</body>
-</html>
-"""
-
-
-@app.route("/")
-def index():
-    return render_template_string(DASHBOARD_HTML)
-
-
-@app.route("/api/state")
-def get_state():
-    return jsonify(STATE)
-
-
-@app.route("/api/sync_now", methods=["POST"])
-def api_sync_now():
-    sync_stark7200_portfolio()
-    return jsonify({"ok": True})
-
-
-@app.route("/api/withdraw", methods=["POST"])
-def api_withdraw():
-    data = request.get_json() or {}
-    to_addr = str(data.get("to", "")).strip()
-    amt = float(data.get("amount", 0))
-    tok = str(data.get("token", "USDC.e")).strip()
-    ok, msg = execute_polygon_usdc_withdrawal(to_addr, amt, tok)
-    return jsonify({"ok": ok, "message": msg})
-
-
-@app.route("/api/ceo_chat", methods=["POST"])
-def api_ceo_chat():
-    data = request.get_json() or {}
-    user_msg = data.get("message", "").strip()
-    if not user_msg:
-        return jsonify({"ok": False})
-    STATE["ceo_chat"].append({"role": "owner", "text": user_msg})
-    add_log("CHIEF", f"Boss message received: '{user_msg[:45]}'")
-    reply = ask_chief_ceo_brain(user_msg)
-    STATE["ceo_chat"].append({"role": "ceo", "text": reply})
-    return jsonify({"ok": True, "reply": reply})
-
-
-@app.route("/download_tax")
-def download_tax():
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Trade_Ledger"
-    ws.append(
-        [
-            "Timestamp",
-            "Market",
-            "Entry",
-            "Exit",
-            "Stake (pUSD)",
-            "PnL (pUSD)",
-            "PnL (INR @93)",
-            "Sec 115BBH Tax (31.2% INR)",
-        ]
-    )
-    for t in STATE["closed_trades"]:
-        inr = round(t["pnl"] * 93.0, 2)
-        tax = round(max(0.0, inr) * 0.312, 2)
-        ws.append([t["timestamp"], t["market"], t["entry"], t["exit"], t["stake"], t["pnl"], inr, tax])
-    buf = BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
-
-
-threading.Thread(target=stark_ai_worker, daemon=True).start()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
+      <div style="font-size:11px; color:#94a3b8; text-align:center; background
