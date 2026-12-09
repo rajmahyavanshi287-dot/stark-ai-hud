@@ -71,7 +71,7 @@ STATE = {
     "min_ev": 0.35,
     "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
-    "active_funded_wallet": "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639",
+    "active_funded_wallet": POLY_FUNDER or "0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639",
     "linked_wallets": [],
     "diagnostic_note": "Syncing funded wallet...",
     "owner_ideas": [],
@@ -84,7 +84,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark AI v9.9 live hai! Funded wallet 0x45282c... ($1.00 USDC) bind ho gaya hai aur micro-sprint sizing ($0.50+ orders) active hai."
+            "text": "Boss, Stark AI v10.0 live hai! Funded wallet sync, micro-sprint sizing, aur CEO brain sab active hain."
         }
     ]
 }
@@ -102,11 +102,11 @@ secure_client = None
 
 def get_all_candidate_wallets():
     wallets = set()
+    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
+        wallets.add(POLY_FUNDER)
     for kw in KNOWN_WALLETS:
         if kw.startswith("0x") and len(kw) == 42:
             wallets.add(kw)
-    if POLY_FUNDER and POLY_FUNDER.startswith("0x") and len(POLY_FUNDER) == 42:
-        wallets.add(POLY_FUNDER)
 
     if POLY_PRIVATE_KEY and Account:
         try:
@@ -142,14 +142,45 @@ def init_secure_client_for_wallet(wallet_addr):
             wallet=wallet_addr
         )
         STATE["active_funded_wallet"] = wallet_addr
-        add_log("CHIEF", f"SecureClient bound to funded wallet {wallet_addr[:10]}...")
+        add_log("CHIEF", f"SecureClient bound to wallet {wallet_addr[:10]}...")
     except Exception as e:
         add_log("RISK", f"SecureClient Init ERROR: {str(e)}")
 
 if POLY_PRIVATE_KEY:
-    init_secure_client_for_wallet("0x45282c757dEF243cDB4F7Ad555c5c7f5474E2639")
+    init_secure_client_for_wallet(STATE["active_funded_wallet"])
 else:
     add_log("RISK", "POLY_PRIVATE_KEY missing in Railway Variables!")
+
+def query_clob_collateral_usd():
+    if not secure_client:
+        return 0.0
+    targets = [secure_client]
+    for sub_attr in ("_client", "clob_client", "client"):
+        sub = getattr(secure_client, sub_attr, None)
+        if sub is not None:
+            targets.append(sub)
+
+    for obj in targets:
+        for fn_name in ("get_balance_allowance", "get_balance", "get_collateral_balance"):
+            fn = getattr(obj, fn_name, None)
+            if not callable(fn):
+                continue
+            for call_variant in (
+                lambda: fn(asset_type="COLLATERAL"),
+                lambda: fn({"asset_type": "COLLATERAL"}),
+                lambda: fn(),
+            ):
+                try:
+                    res = call_variant()
+                    if isinstance(res, dict) and "balance" in res:
+                        raw_b = float(res["balance"])
+                        return raw_b / 1_000_000.0 if raw_b > 10000 else raw_b
+                    if isinstance(res, (int, float, Decimal)):
+                        val = float(res)
+                        return val / 1_000_000.0 if val > 10000 else val
+                except Exception:
+                    continue
+    return 0.0
 
 def sync_live_wallet_balance():
     wallets = get_all_candidate_wallets()
@@ -192,6 +223,12 @@ def sync_live_wallet_balance():
         if w_total > best_bal:
             best_bal = w_total
             best_wallet = w
+
+    clob_usd = query_clob_collateral_usd()
+    if clob_usd > best_bal:
+        best_bal = clob_usd
+        fetched_any = True
+        details.append(f"CLOB=${clob_usd:.2f}")
 
     if best_bal > 0 and best_wallet != STATE["active_funded_wallet"]:
         init_secure_client_for_wallet(best_wallet)
@@ -286,7 +323,6 @@ def sync_wallet_positions_and_history():
     STATE["active_positions"] = combined_active
     STATE["portfolio_value_usd"] = round(pos_value_sum, 2)
 
-    # Closed / Activity History
     for w in wallets:
         for ep in ("closed-positions", "activity"):
             try:
@@ -489,10 +525,12 @@ def evaluate_weather_edge(question, yes_price):
     return matched_city, base_conf, ev
 
 def agent_risk_and_size(yes_price, ai_conf, ev):
-    if ai_conf < STATE["min_confidence"]:
-        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
-    if ev < STATE["min_ev"]:
-        return False, 0.0, f"EV +{ev}x < +{STATE["min_ev']}x"
+    min_conf_req = STATE["min_confidence"]
+    min_ev_req = STATE["min_ev"]
+    if ai_conf < min_conf_req:
+        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(min_conf_req*100)}%"
+    if ev < min_ev_req:
+        return False, 0.0, f"EV +{ev}x < +{min_ev_req}x"
 
     bal = STATE["treasury_pusd"]
     tgt = STATE["target_floor"]
@@ -511,11 +549,11 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
         stake = min(stake, round(bal * 0.95, 2), 6.0)
 
     if bal < min_order_cost or stake < min_order_cost:
-        return False, 0.0, f"Bal ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
+        return False, 0.0, f"Bal ${bal:.2f} < 5-share min${min_order_cost:.2f}"
     return True, stake, "Approved"
 
 def stark_ai_worker():
-    add_log("CHIEF", "Stark AI v9.9 Micro-Sprint & Funded Wallet Desk booted.")
+    add_log("CHIEF", "Stark AI v10.0 Micro-Sprint & Funded Wallet Desk booted.")
     sync_live_wallet_balance()
     sync_wallet_positions_and_history()
     add_log("CHIEF", f"Wallet Sync Diagnostic: {STATE['diagnostic_note']}")
@@ -560,7 +598,7 @@ def stark_ai_worker():
                             add_log("FILLS", f"ORDER PLACED: {str(res)[:65]}")
                             break
 
-                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} | Trades: ${STATE['portfolio_value_usd']:.2f}")
+                add_log("CHIEF", f"Cycle: {len(weather_markets)} weather ({candidates} in band) | Cash: ${STATE['treasury_pusd']:.2f} \vert{} Trades:${STATE['portfolio_value_usd']:.2f}")
             except Exception as e:
                 add_log("RISK", f"Cycle error: {str(e)[:140]}")
 
@@ -570,7 +608,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK AI v9.9 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK AI v10.0 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -583,206 +621,3 @@ DASHBOARD_HTML = """
     .main-grid { display:grid; grid-template-columns: 1fr 1.45fr 1fr; gap:14px; margin-top:14px; }
     .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
     h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
-    table { width:100%; border-collapse:collapse; font-size:11.5px; }
-    th, td { text-align:left; padding:6px 5px; border-bottom:1px solid #1e293b; }
-    th { color:#94a3b8; font-size:10px; }
-    .pos { color:#34d399; font-weight:bold; } .neg { color:#f87171; font-weight:bold; }
-    .pill-open { background:#064e3b; color:#34d399; padding:2px 6px; border-radius:3px; font-size:10px; }
-    .pill-closed { background:#1e293b; color:#94a3b8; padding:2px 6px; border-radius:3px; font-size:10px; }
-    button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
-    .logbox { height:180px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
-    .chatbox { height:350px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
-    .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
-    .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; white-space:pre-wrap; }
-    .chat-input { display:flex; gap:6px; }
-    .chat-input input { flex:1; background:#040812; border:1px solid #334155; color:#f8fafc; padding:8px; border-radius:4px; font-family:inherit; font-size:12px; }
-  </style>
-</head>
-<body>
-  <div class="topbar">
-    <div><strong>⚡ STARK AI // SELF-EVOLVING 6-AGENT DESK v9.9</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
-    <div>
-      <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
-    </div>
-  </div>
-
-  <div class="diag-bar" id="diagBar">🔍 Wallet & API Diagnostic: Loading...</div>
-
-  <div class="kpis">
-    <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing...</strong></div>
-    <div class="kpi"><small>OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small>VAULT LOCKED</small><strong id="vault">$0.00</strong></div>
-    <div class="kpi"><small>RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
-  </div>
-
-  <div class="main-grid">
-    <div class="card">
-      <h3>⬡ 6-AGENT NEURAL CORE</h3>
-      <svg viewBox="0 0 320 310" width="100%" height="260">
-        <polygon points="160,25 272,90 272,220 160,285 48,220 48,90" fill="none" stroke="#1e293b" stroke-width="1.5"/>
-        <line x1="160" y1="45" x2="160" y2="155" stroke="#38bdf8" stroke-width="1.8"/>
-        <line x1="255" y1="100" x2="160" y2="155" stroke="#a855f7" stroke-width="1.8"/>
-        <line x1="255" y1="210" x2="160" y2="155" stroke="#ef4444" stroke-width="1.8"/>
-        <line x1="160" y1="265" x2="160" y2="155" stroke="#22c55e" stroke-width="1.8"/>
-        <line x1="65" y1="210" x2="160" y2="155" stroke="#10b981" stroke-width="1.8"/>
-        <line x1="65" y1="100" x2="160" y2="155" stroke="#f59e0b" stroke-width="1.8"/>
-        <g id="node-SCAN"><polygon points="160,19 183,32 183,58 160,71 137,58 137,32" fill="#071324" stroke="#38bdf8" stroke-width="2"/><text x="160" y="48" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text></g>
-        <g id="node-MODELS"><polygon points="255,74 278,87 278,113 255,126 232,113 232,87" fill="#071324" stroke="#a855f7" stroke-width="2"/><text x="255" y="103" fill="#a855f7" font-size="9" text-anchor="middle" font-weight="bold">MODELS</text></g>
-        <g id="node-RISK"><polygon points="255,184 278,197 278,223 255,236 232,223 232,197" fill="#071324" stroke="#ef4444" stroke-width="2"/><text x="255" y="213" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text></g>
-        <g id="node-FILLS"><polygon points="160,239 183,252 183,278 160,291 137,278 137,252" fill="#071324" stroke="#22c55e" stroke-width="2"/><text x="160" y="268" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text></g>
-        <g id="node-SIZE"><polygon points="65,184 88,197 88,223 65,236 42,223 42,197" fill="#071324" stroke="#10b981" stroke-width="2"/><text x="65" y="213" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text></g>
-        <g id="node-METAR"><polygon points="65,74 88,87 88,113 65,126 42,113 42,87" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="65" y="103" fill="#f59e0b" font-size="9" text-anchor="middle" font-weight="bold">METAR</text></g>
-        <g id="node-CHIEF"><polygon points="160,115 195,135 195,175 160,195 125,175 125,135" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="152" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="165" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
-      </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px;">
-        ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
-      </div>
-    </div>
-
-    <div class="card">
-      <h3>🟢 LIVE OPEN POSITIONS & ORDERS (<span id="openCount">0</span>)</h3>
-      <table>
-        <thead><tr><th>Status</th><th>Market</th><th>Entry</th><th>Now</th><th>TP</th><th>Live PnL</th></tr></thead>
-        <tbody id="activeTable"><tr><td colspan="6">Syncing...</td></tr></tbody>
-      </table>
-
-      <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
-      <table>
-        <thead><tr><th>Status</th><th>Market</th><th>Entry → Exit</th><th>Stake</th><th>Realized PnL</th></tr></thead>
-        <tbody id="closedTable"><tr><td colspan="5">No closed trades yet.</td></tr></tbody>
-      </table>
-
-      <h3 style="margin-top:14px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
-      <div class="logbox" id="logs"></div>
-    </div>
-
-    <div class="card">
-      <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
-      <div class="chatbox" id="chatbox"></div>
-      <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="CHIEF CEO se baat karein..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
-        <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
-      </div>
-    </div>
-  </div>
-
-<script>
-let lastChatLen = 0;
-
-async function refresh() {
-  const res = await fetch('/api/state');
-  const d = await res.json();
-  document.getElementById('status').innerText = d.status;
-  document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
-  document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
-  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2);
-  document.getElementById('vault').innerText = '$' + d.vault_locked_pusd.toFixed(2);
-  document.getElementById('activeAgentLabel').innerText = d.active_agent;
-  document.getElementById('openCount').innerText = d.active_positions.length;
-  document.getElementById('closedCount').innerText = d.closed_trades.length;
-
-  const ab = document.getElementById('activeTable');
-  ab.innerHTML = d.active_positions.length ? d.active_positions.map(p => `
-    <tr>
-      <td><span class="pill-open">${p.status_tag || 'OPEN'}</span></td>
-      <td>${p.market}</td>
-      <td>$${p.entry_price.toFixed(2)}</td>
-      <td>$${p.current_price.toFixed(2)}</td>
-      <td>$${p.target.toFixed(2)}</td>
-      <td class="${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="6">Scanning weather markets for qualifying entry...</td></tr>';
-
-  const cb = document.getElementById('closedTable');
-  cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
-    <tr>
-      <td><span class="pill-closed">CLOSED</span></td>
-      <td>${t.market}</td>
-      <td>$${t.entry.toFixed(2)} → $${t.exit.toFixed(2)}</td>
-      <td>$${t.stake.toFixed(2)}</td>
-      <td class="${t.pnl >= 0 ? 'pos' : 'neg'}">$${t.pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="5">No closed trades yet.</td></tr>';
-
-  document.getElementById('logs').innerHTML = d.logs.map(l => `<div>${l}</div>`).join('');
-
-  if (d.ceo_chat.length !== lastChatLen) {
-    lastChatLen = d.ceo_chat.length;
-    const chatEl = document.getElementById('chatbox');
-    chatEl.innerHTML = d.ceo_chat.map(m => `<div class="${m.role === 'owner' ? 'msg-owner' : 'msg-ceo'}">${m.text}</div>`).join('');
-    chatEl.scrollTop = chatEl.scrollHeight;
-  }
-}
-
-async function sendCeoCmd() {
-  const inp = document.getElementById('ceoInput');
-  const btn = document.getElementById('sendBtn');
-  const chatEl = document.getElementById('chatbox');
-  const text = inp.value.trim();
-  if (!text) return;
-
-  inp.value = '';
-  btn.disabled = true;
-  btn.innerText = '...';
-
-  chatEl.innerHTML += `<div class="msg-owner">${text}</div><div class="msg-ceo" id="tempThinking">⚡ CHIEF analyzing...</div>`;
-  chatEl.scrollTop = chatEl.scrollHeight;
-
-  try {
-    await fetch('/api/ceo_chat', {
-      method: 'POST',
-      headers: {'Content-Type': 'application/json'},
-      body: JSON.stringify({message: text})
-    });
-    lastChatLen = 0;
-    await refresh();
-  } finally {
-    btn.disabled = false;
-    btn.innerText = 'Send';
-  }
-}
-
-setInterval(refresh, 3500);
-refresh();
-</script>
-</body>
-</html>
-"""
-
-@app.route("/")
-def index():
-    return render_template_string(DASHBOARD_HTML)
-
-@app.route("/api/state")
-def get_state():
-    return jsonify(STATE)
-
-@app.route("/api/ceo_chat", methods=["POST"])
-def api_ceo_chat():
-    data = request.get_json() or {}
-    user_msg = data.get("message", "").strip()
-    if not user_msg:
-        return jsonify({"ok": False})
-    STATE["ceo_chat"].append({"role": "owner", "text": user_msg})
-    add_log("CHIEF", f"Boss message received: '{user_msg[:45]}'")
-    reply = ask_chief_ceo_brain(user_msg)
-    STATE["ceo_chat"].append({"role": "ceo", "text": reply})
-    return jsonify({"ok": True, "reply": reply})
-
-@app.route("/download_tax")
-def download_tax():
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Trade_Ledger"
-    ws.append(["Timestamp", "Market", "Entry", "Exit", "Stake (pUSD)", "PnL (pUSD)", "PnL (INR @93)", "Sec 115BBH Tax (31.2% INR)"])
-    for t in STATE["closed_trades"]:
-        inr = round(t["pnl"] * 93.0, 2)
-        tax = round(max(0.0, inr) * 0.312, 2)
-        ws.append([t["timestamp"], t["market"], t["entry"], t["exit"], t["stake"], t["pnl"], inr, tax])
-    buf = BytesIO()
-    wb.save(buf)
-    buf.seek(0)
-    return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
-
-threading.Thread(target=stark_ai_worker, daemon=True).start()
-
-if __name__ == "__main__":
-    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
