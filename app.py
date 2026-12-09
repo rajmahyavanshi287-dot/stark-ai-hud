@@ -24,7 +24,7 @@ VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.60"))
 POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
     "Origin": "https://polymarket.com",
     "Referer": "https://polymarket.com/",
@@ -147,7 +147,7 @@ STATE = {
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v13.1...",
+    "diagnostic_note": "Connecting Stark v13.2...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -163,7 +163,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v13.1 live hai! Top header mein Owner Target Floor aur Remaining to Achieve Goal dono real-time mein add ho gaye hain."
+            "text": "Boss, Stark v13.2 live hai! Exact target parsing, vault lock reset, aur chat rule controls ab sahi tarike se kaam kar rahe hain."
         }
     ],
 }
@@ -688,6 +688,7 @@ def update_target_archive_status(total_equity_usd):
         STATE["vault_locked_pusd"] = round(max(STATE.get("vault_locked_pusd", 0.0), tgt), 2)
         STATE["surplus_usd"] = round(max(0.0, total_equity_usd - tgt), 2)
     else:
+        STATE["vault_locked"] = False
         STATE["surplus_usd"] = 0.0
     compute_deadline_plan()
 
@@ -1199,36 +1200,45 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
 
 def ask_chief_ceo_brain(user_msg):
     cmd = user_msg.lower()
-    nums = re.findall(r"\d+(?:\.\d+)?", cmd)
     action_notes = []
 
     dl_note = parse_and_set_deadline(user_msg)
     if dl_note:
         action_notes.append(dl_note)
 
-    if ("edge score" in cmd or "min_edge_score" in cmd) and nums:
-        new_es = max(0.25, min(5.0, float(nums[0])))
-        STATE["opportunity_guard"]["min_edge_score"] = round(new_es, 2)
-        action_notes.append(f"min_edge_score updated to {STATE['opportunity_guard']['min_edge_score']:.2f}")
-        add_log("CHIEF", f"Live rule update: min_edge_score = {STATE['opportunity_guard']['min_edge_score']:.2f}")
+    es_match = re.search(r"(?:min[_\s]*)?edge\s*score\s*[:=]?\s*(\d+(?:\.\d+)?)", cmd)
+    if es_match:
+        raw_es = float(es_match.group(1))
+        if 0.25 <= raw_es <= 5.0:
+            STATE["opportunity_guard"]["min_edge_score"] = round(raw_es, 2)
+            action_notes.append(f"min_edge_score updated to {STATE['opportunity_guard']['min_edge_score']:.2f}")
+            add_log("CHIEF", f"Live rule update: min_edge_score = {STATE['opportunity_guard']['min_edge_score']:.2f}")
 
-    if ("max exposure" in cmd or "max_exposure" in cmd or "exposure" in cmd) and nums:
-        new_exp = max(10.0, min(95.0, float(nums[0])))
-        STATE["opportunity_guard"]["max_exposure_pct"] = round(new_exp, 1)
-        STATE["capital_flow"]["max_exposure_pct"] = round(new_exp, 1)
-        update_capital_flow_metrics(
-            STATE.get("treasury_pusd", 0.0),
-            STATE.get("portfolio_value_usd", 0.0),
-            STATE.get("total_equity_usd", 0.0),
-        )
-        action_notes.append(f"max_exposure_pct updated to {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
-        add_log("CHIEF", f"Live rule update: max_exposure_pct = {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
+    exp_match = re.search(r"(?:max[_\s]*)?exposure\s*(?:pct|percent|%)?\s*[:=]?\s*(\d+(?:\.\d+)?)", cmd)
+    if exp_match:
+        raw_exp = float(exp_match.group(1))
+        if 10.0 <= raw_exp <= 95.0:
+            STATE["opportunity_guard"]["max_exposure_pct"] = round(raw_exp, 1)
+            STATE["capital_flow"]["max_exposure_pct"] = round(raw_exp, 1)
+            update_capital_flow_metrics(
+                STATE.get("treasury_pusd", 0.0),
+                STATE.get("portfolio_value_usd", 0.0),
+                STATE.get("total_equity_usd", 0.0),
+            )
+            action_notes.append(f"max_exposure_pct updated to {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
+            add_log("CHIEF", f"Live rule update: max_exposure_pct = {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
 
-    if "target" in cmd and nums:
-        new_t = float(nums[0])
-        STATE["target_floor"] = new_t
-        update_target_archive_status(STATE.get("total_equity_usd", 0.0))
-        action_notes.append(f"Target Floor updated to ${new_t:.2f}")
+    tgt_match = re.search(r"target\s*(?:floor|goal)?\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)", cmd)
+    if tgt_match:
+        new_t = float(tgt_match.group(1))
+        if new_t >= 5.0:
+            STATE["target_floor"] = new_t
+            STATE["vault_locked"] = False
+            STATE["vault_locked_pusd"] = 0.0
+            STATE["target_archived_at"] = ""
+            update_target_archive_status(STATE.get("total_equity_usd", 0.0))
+            action_notes.append(f"Target Floor updated to ${new_t:.2f}")
+            add_log("CHIEF", f"Target Floor set to ${new_t:.2f}")
 
     if "aggressive" in cmd or "sprint" in cmd:
         STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
@@ -1243,6 +1253,12 @@ def ask_chief_ceo_brain(user_msg):
     elif "resume" in cmd or "trading chalu" in cmd:
         STATE["status"] = "ACTIVE"
         action_notes.append("System status set to ACTIVE")
+
+    if action_notes:
+        try:
+            sync_stark7200_portfolio()
+        except Exception:
+            pass
 
     plan = compute_deadline_plan()
 
@@ -1439,7 +1455,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_ai_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark v13.1 (6-Card Header w/ Target Floor & Remaining Goal + Real-Time Live P/L) booting...")
+    add_log("CHIEF", "Stark v13.2 (Exact Target Parsing + Vault Lock Reset + Real-Time Live P/L) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1638,7 +1654,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v13.1 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v13.2 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     * { box-sizing: border-box; }
     html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
@@ -1722,7 +1738,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.1</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px; flex-wrap:wrap;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
