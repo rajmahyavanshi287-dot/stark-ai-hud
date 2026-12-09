@@ -163,7 +163,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark-EOA desk live hai! Target parsing, vault lock reset, order sync, aur chat controls ab sahi tarike se kaam kar rahe hain."
+            "text": "Boss, Stark-EOA desk live hai! Target parsing, vault lock reset, open limit order sync, aur chat controls sab active hain."
         }
     ],
 }
@@ -173,6 +173,9 @@ active_sig_type = 3
 clob_sdk_ver = "none"
 token_title_cache = {}
 order_lock = threading.Lock()
+sync_lock = threading.RLock()
+last_closed_sync = 0.0
+_last_orders_err = {"msg": "", "ts": 0.0}
 
 
 def add_log(agent, msg):
@@ -601,7 +604,7 @@ def extract_v2_list(payload):
     if isinstance(payload, list):
         return payload
     if isinstance(payload, dict):
-        for key in ("data", "positions", "items", "results", "trades", "orders"):
+        for key in ("data", "positions", "items", "results", "trades", "orders", "open_orders"):
             if isinstance(payload.get(key), list):
                 return payload[key]
     return []
@@ -806,7 +809,55 @@ def run_loss_post_mortem(trade_rec, loss_key):
     push_activity("POST-MORTEM", f"Loss Analyzed & Rule Upgraded: {trade_rec['market'][:32]}", lesson_txt, persistent=True)
 
 
-def sync_stark_eoa_portfolio():
+def fetch_open_orders_safe():
+    """Fetch resting orders from the CLOB with broad SDK support and explicit error logging."""
+    if clob_direct is None:
+        return []
+    last_err = None
+    for name in ("get_orders", "get_open_orders"):
+        fn = getattr(clob_direct, name, None)
+        if not fn:
+            continue
+        try:
+            res = fn()
+            items = extract_v2_list(res)
+            if items or isinstance(res, (list, dict)):
+                return items
+        except TypeError:
+            try:
+                try:
+                    from py_clob_client_v2.clob_types import OpenOrderParams
+                except Exception:
+                    from py_clob_client.clob_types import OpenOrderParams
+                res = fn(OpenOrderParams())
+                items = extract_v2_list(res)
+                if items or isinstance(res, (list, dict)):
+                    return items
+            except Exception as e:
+                last_err = e
+        except Exception as e:
+            last_err = e
+
+    if last_err is not None:
+        msg = str(last_err)[:150]
+        if msg != _last_orders_err["msg"] or time.time() - _last_orders_err["ts"] > 60:
+            _last_orders_err["msg"] = msg
+            _last_orders_err["ts"] = time.time()
+            add_log("RISK", f"open orders fetch err: {msg}")
+    return []
+
+
+def sync_stark_eoa_portfolio(force_closed=False):
+    if not sync_lock.acquire(timeout=20):
+        return
+    try:
+        _sync_impl(force_closed)
+    finally:
+        sync_lock.release()
+
+
+def _sync_impl(force_closed=False):
+    global last_closed_sync
     get_signer_address()
     track_wallet = PROXY_WALLET
 
@@ -829,6 +880,7 @@ def sync_stark_eoa_portfolio():
     locked_orders_val = 0.0
     live_pnl_sum = 0.0
 
+    # 1. Filled / Open Positions from Data API
     try:
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
@@ -887,55 +939,73 @@ def sync_stark_eoa_portfolio():
     except Exception as e:
         add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
-    if clob_direct is not None:
+    # 2. Resting Open Limit Orders from CLOB
+    open_orders = fetch_open_orders_safe() if clob_direct is not None else []
+    order_agg = {}
+    for o in open_orders:
         try:
-            raw_orders = clob_direct.get_orders()
-            open_orders = extract_v2_list(raw_orders)
-            for o in open_orders:
-                status_o = str(o.get("status", "LIVE")).upper()
-                if status_o in ("CANCELED", "CANCELLED", "MATCHED", "FILLED"):
-                    continue
-                oid = str(o.get("asset_id") or o.get("token_id") or "")
-                if not oid or oid in seen_tokens:
-                    continue
-                price = float(o.get("price", 0) or 0)
-                orig_size = float(o.get("original_size") or o.get("size") or 0)
-                matched_size = float(o.get("size_matched") or 0)
-                rem_size = max(0.0, orig_size - matched_size) if orig_size > 0 else 0.0
+            if not isinstance(o, dict):
+                continue
+            status_o = str(o.get("status") or o.get("order_status") or "LIVE").upper()
+            if status_o in ("CANCELED", "CANCELLED", "MATCHED", "FILLED", "EXPIRED", "INVALID"):
+                continue
+            oid = str(
+                o.get("asset_id")
+                or o.get("token_id")
+                or o.get("asset")
+                or o.get("tokenId")
+                or o.get("market")
+                or ""
+            )
+            if not oid:
+                continue
+            side_o = str(o.get("side") or "BUY").upper()
+            price = float(o.get("price") or o.get("limit_price") or 0)
+            orig_size = float(o.get("original_size") or o.get("size") or o.get("initial_size") or 0)
+            matched_size = float(o.get("size_matched") or o.get("filled_size") or 0)
+            rem_size = max(0.0, orig_size - matched_size) if orig_size > 0 else 0.0
+            if rem_size <= 0 or price <= 0:
+                continue
+            outcome_lbl = str(o.get("outcome") or "YES").upper()
+            a = order_agg.setdefault(
+                oid,
+                {"shares": 0.0, "cost": 0.0, "locked": 0.0, "n": 0, "outcome": outcome_lbl},
+            )
+            a["shares"] += rem_size
+            a["cost"] += price * rem_size
+            if side_o == "BUY":
+                a["locked"] += price * rem_size
+            a["n"] += 1
+        except Exception as e:
+            add_log("RISK", f"order parse err: {str(e)[:100]}")
 
-                if matched_size > 0 and price > 0:
-                    live_px = fetch_live_token_price(oid, price)
-                    matched_pnl = round((live_px - price) * matched_size, 2)
-                    live_pnl_sum += matched_pnl
-                else:
-                    live_px = fetch_live_token_price(oid, price)
-                    matched_pnl = 0.0
+    for oid, a in order_agg.items():
+        locked_orders_val += a["locked"]
+        if oid in seen_tokens or a["shares"] <= 0:
+            continue
+        avg_px = a["cost"] / a["shares"]
+        live_px = fetch_live_token_price(oid, avg_px)
+        resolved = resolve_market_title_by_token(oid)
+        known_title = next(
+            (s_["market"] for s_ in STATE["session_orders"] if s_["token_id"] == oid), ""
+        ) or (f"{resolved[:38]} ({a['outcome']})" if resolved else f"Limit Order ({oid[:10]}...)")
+        combined_active.append(
+            {
+                "token_id": oid,
+                "status_tag": "OPEN LIMIT" if a["n"] == 1 else f"{a['n']}x LIMIT",
+                "market": known_title,
+                "shares": round(a["shares"], 1),
+                "entry_price": round(avg_px, 2),
+                "current_price": round(live_px, 2),
+                "stake": round(a["cost"], 2),
+                "value": round(a["cost"], 2),
+                "target": STATE["auto_tp_price"],
+                "unrealized_pnl": 0.0,
+            }
+        )
+        seen_tokens.add(oid)
 
-                if rem_size > 0:
-                    locked_val = round(price * rem_size, 2)
-                    positions_val += locked_val
-                    locked_orders_val += locked_val
-                    known_title = next(
-                        (s["market"] for s in STATE["session_orders"] if s["token_id"] == oid), ""
-                    ) or resolve_market_title_by_token(oid) or f"Limit Order ({oid[:10]}...)"
-                    combined_active.append(
-                        {
-                            "token_id": oid,
-                            "status_tag": "OPEN LIMIT",
-                            "market": known_title,
-                            "shares": round(rem_size, 1),
-                            "entry_price": round(price, 2),
-                            "current_price": round(live_px, 2),
-                            "stake": locked_val,
-                            "value": locked_val,
-                            "target": STATE["auto_tp_price"],
-                            "unrealized_pnl": matched_pnl,
-                        }
-                    )
-                    seen_tokens.add(oid)
-        except Exception:
-            pass
-
+    # 3. Recently Placed Session Orders (before CLOB indexing catches up)
     now_ts = time.time()
     kept_session = []
     for so in STATE["session_orders"]:
@@ -945,7 +1015,6 @@ def sync_stark_eoa_portfolio():
             entry_p = float(so.get("entry_price", 0) or 0)
             live_px = fetch_live_token_price(tid, entry_p)
             val = round(float(so.get("value", 0)), 2)
-            positions_val += val
             locked_orders_val += val
             row_copy = dict(so)
             row_copy["current_price"] = round(live_px, 2)
@@ -955,25 +1024,29 @@ def sync_stark_eoa_portfolio():
             kept_session.append(so)
     STATE["session_orders"] = kept_session
 
-    raw_live_cash = max(clob_usd, onchain_usd, api_cash)
+    raw_live_cash = clob_usd if clob_usd > 0 else (onchain_usd if onchain_usd > 0 else api_cash)
     cash_source = "LiveAPI"
     if raw_live_cash == 0.0 and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
-        raw_live_cash = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
-        cash_source = "DepositLedger"
+        raw_live_cash = VERIFIED_ACCOUNT_DEPOSIT_USD
+        cash_source = "DepositLedger-ESTIMATE"
 
-    if raw_live_cash > 0:
-        avail_withdraw = round(max(0.0, raw_live_cash - (locked_orders_val if cash_source == "LiveAPI" else 0.0)), 2)
+    if cash_source == "LiveAPI":
+        free_cash = max(0.0, raw_live_cash - locked_orders_val)
+        total_eq = round(raw_live_cash + positions_val, 2)
     else:
-        avail_withdraw = 0.0
+        free_cash = max(0.0, raw_live_cash - positions_val - locked_orders_val)
+        total_eq = round(max(raw_live_cash, free_cash + positions_val + locked_orders_val), 2)
+    free_cash = round(free_cash, 2)
+    avail_withdraw = free_cash
+    in_trades_val = round(positions_val + locked_orders_val, 2)
 
-    total_eq = round(raw_live_cash + positions_val, 2)
-    STATE["treasury_pusd"] = round(raw_live_cash, 2)
+    STATE["treasury_pusd"] = free_cash
     STATE["available_to_withdraw_usd"] = avail_withdraw
     STATE["locked_orders_usd"] = round(locked_orders_val, 2)
-    STATE["portfolio_value_usd"] = round(positions_val, 2)
+    STATE["portfolio_value_usd"] = in_trades_val
     STATE["total_equity_usd"] = total_eq
     STATE["unrealized_pnl_total"] = round(live_pnl_sum, 2)
-    update_capital_flow_metrics(raw_live_cash, positions_val, total_eq)
+    update_capital_flow_metrics(free_cash, in_trades_val, total_eq)
     update_target_archive_status(total_eq)
 
     STATE["active_positions"] = combined_active
@@ -991,9 +1064,12 @@ def sync_stark_eoa_portfolio():
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
         f"Stark-EOA(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
-        f"LivePnL=${live_pnl_sum:+.2f} | AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f}"
+        f"LivePnL=${live_pnl_sum:+.2f} | FreeCash=${avail_withdraw:.2f} | Locked=${locked_orders_val:.2f} | Balance({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f} | Sync {STATE['last_sync_utc']}"
     )
 
+    if not (force_closed or time.time() - last_closed_sync > 60):
+        return
+    last_closed_sync = time.time()
     try:
         c_resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=CLOSED",
@@ -1183,7 +1259,6 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, err_msg[:140]
 
 
-# --- PATCH 1: live order-book info (tick size, min size, best bid/ask, neg-risk) ---
 def get_book_info(token_id):
     r = requests.get(
         f"https://clob.polymarket.com/book?token_id={token_id}",
@@ -1202,7 +1277,6 @@ def get_book_info(token_id):
     return best_bid, best_ask, tick, min_size, neg_risk
 
 
-# --- PATCH 2: robust post-only limit order (no silent taker fallback) ---
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, post_only=True):
     if clob_direct is None:
         raise RuntimeError("Deposit CLOB client not initialized")
@@ -1219,9 +1293,10 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
     price = float(price_float)
     if post_only:
         if is_buy:
-            price = min(price, best_ask - tick)   # stay below the best ask
+            max_cap = float(STATE.get("max_entry_price", 0.42))
+            price = min(price, best_ask - tick, max_cap)
         else:
-            price = max(price, best_bid + tick)   # stay above the best bid
+            price = max(price, best_bid + tick)
     price = round(round(price / tick) * tick, 4)
     if price < tick or price > 1 - tick:
         raise ValueError(f"No valid post-only price (bid={best_bid}, ask={best_ask}, tick={tick})")
@@ -1245,7 +1320,7 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
 
     sig = inspect.signature(clob_direct.post_order)
     if "post_only" in sig.parameters:
-        return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)  # no silent fallback
+        return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
@@ -1323,6 +1398,7 @@ def ask_chief_ceo_brain(user_msg):
         "opportunity_guard": STATE["opportunity_guard"],
         "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
+        "locked_orders_usd": STATE["locked_orders_usd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "unrealized_pnl_total_usd": STATE["unrealized_pnl_total"],
         "total_equity_usd": STATE["total_equity_usd"],
@@ -1509,7 +1585,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk booting (Exact Target Parsing + Vault Lock Reset + Order Sync + Multi-Trade Guard + Live P/L)...")
+    add_log("CHIEF", "Stark-EOA desk booting (Book-Aware Post-Only + Open Order Sync + Target/Vault Lock + Live P/L)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1524,14 +1600,12 @@ def stark_eoa_worker():
     sync_stark_eoa_portfolio()
     push_activity(
         "WALLET SYNC",
-        f"Stark-EOA Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
+        f"Stark-EOA Connected | Free Cash: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
     last_weather_sync = 0
     last_health_sync = time.time()
-
-    # PATCH 3: markets whose order was rejected are skipped for 10 minutes
     failed_until = {}
 
     while True:
@@ -2153,7 +2227,7 @@ def get_state():
 @app.route("/api/sync_now", methods=["POST"])
 def api_sync_now():
     run_startup_health_check()
-    sync_stark_eoa_portfolio()
+    sync_stark_eoa_portfolio(force_closed=True)
     return jsonify({"ok": True})
 
 
@@ -2207,7 +2281,19 @@ def download_tax():
     return send_file(buf, as_attachment=True, download_name="Stark_AI_Indian_Tax_Report.xlsx")
 
 
+def live_sync_loop():
+    time.sleep(8)
+    while True:
+        try:
+            if clob_direct is not None:
+                sync_stark_eoa_portfolio()
+        except Exception as e:
+            add_log("RISK", f"live sync err: {str(e)[:120]}")
+        time.sleep(5)
+
+
 threading.Thread(target=stark_eoa_worker, daemon=True).start()
+threading.Thread(target=live_sync_loop, daemon=True).start()
 
 if __name__ == "__main__":
     app.run(host="0.0.0.0", port=int(os.environ.get("PORT", 8080)))
