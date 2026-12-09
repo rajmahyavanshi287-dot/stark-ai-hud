@@ -94,6 +94,8 @@ STATE = {
     "ceo_mode": "SPRINT_COMPOUND",
     "live_trading_active": False,
     "treasury_pusd": 0.00,
+    "available_to_withdraw_usd": 0.00,
+    "locked_orders_usd": 0.00,
     "portfolio_value_usd": 0.00,
     "total_equity_usd": 0.00,
     "usdc_e_bal": 0.00,
@@ -106,19 +108,19 @@ STATE = {
     "vault_locked": False,
     "target_archived_at": "",
     "surplus_usd": 0.00,
-    "min_confidence": 0.68,  # Saved Risk Rule: Conf >= 68%
-    "min_ev": 1.00,          # Covers 3x-4x up to 8x-10x+ asymmetric setups
-    "min_entry_price": 0.05, # Allows 8x-10x+ brackets
-    "max_entry_price": 0.42, # Saved Risk Rule: Max $0.42
+    "min_confidence": 0.68,
+    "min_ev": 1.00,
+    "min_entry_price": 0.05,
+    "max_entry_price": 0.42,
     "auto_tp_price": 0.72,
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v12.2...",
-    "order_alerts": [],       # Persistent order cards so scans never erase them
+    "diagnostic_note": "Connecting Stark v12.3...",
+    "order_alerts": [],
     "live_activity_feed": [],
-    "session_orders": [],     # Immediate local registry of placed limit orders
+    "session_orders": [],
     "metar_snapshot": {},
     "model_consensus": {},
     "active_positions": [],
@@ -127,7 +129,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v12.2 live hai! Risk Rules (Conf >=68% | Max $0.42) saved hain, aur ab har placed order turant table aur activity feed mein locked dikhega."
+            "text": "Boss, Stark v12.3 live hai! Deposit panel hata diya gaya hai, Withdraw section barkarar hai, aur real-time Available to Withdraw sync active hai."
         }
     ],
 }
@@ -153,7 +155,6 @@ def push_activity(badge, title, detail, persistent=False):
         STATE["order_alerts"].insert(0, item)
         STATE["order_alerts"] = STATE["order_alerts"][:15]
     else:
-        # Update top LIVE SCAN card in-place if consecutive scan, so feed stays clean
         if badge == "LIVE SCAN" and STATE["live_activity_feed"] and STATE["live_activity_feed"][0].get("badge") == "LIVE SCAN":
             STATE["live_activity_feed"][0] = item
         else:
@@ -488,8 +489,8 @@ def sync_stark7200_portfolio():
     combined_active = []
     seen_tokens = set()
     positions_val = 0.0
+    locked_orders_val = 0.0
 
-    # 1. Filled Open Positions from Data API
     try:
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
@@ -544,7 +545,6 @@ def sync_stark7200_portfolio():
     except Exception as e:
         add_log("RISK", f"v2 positions err: {str(e)[:80]}")
 
-    # 2. Live Resting Limit Orders from CLOB API
     if clob_direct is not None:
         try:
             raw_orders = clob_direct.get_orders()
@@ -563,6 +563,7 @@ def sync_stark7200_portfolio():
                 if rem_size > 0:
                     locked_val = round(price * rem_size, 2)
                     positions_val += locked_val
+                    locked_orders_val += locked_val
                     known_title = next(
                         (s["market"] for s in STATE["session_orders"] if s["token_id"] == oid), ""
                     ) or resolve_market_title_by_token(oid) or f"Limit Order ({oid[:10]}...)"
@@ -584,25 +585,33 @@ def sync_stark7200_portfolio():
         except Exception:
             pass
 
-    # 3. Merge Session Orders so newly placed orders appear immediately in the table
     for so in STATE["session_orders"]:
         tid = so.get("token_id", "")
         if tid and tid not in seen_tokens:
             val = round(float(so.get("value", 0)), 2)
             positions_val += val
+            locked_orders_val += val
             combined_active.append(so)
             seen_tokens.add(tid)
 
-    cash_usd = max(clob_usd, onchain_usd, api_cash)
+    raw_live_cash = max(clob_usd, onchain_usd, api_cash)
     cash_source = "LiveAPI"
-    if cash_usd == 0.0 and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
-        cash_usd = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
+    if raw_live_cash == 0.0 and clob_direct is not None and VERIFIED_ACCOUNT_DEPOSIT_USD > 0:
+        raw_live_cash = max(0.0, round(VERIFIED_ACCOUNT_DEPOSIT_USD - positions_val, 2))
         cash_source = "DepositLedger"
 
-    total_eq = round(cash_usd + positions_val, 2)
+    # Real-time Available to Withdraw: free cash minus any unreflected open order lock
+    if raw_live_cash > 0:
+        avail_withdraw = round(max(0.0, raw_live_cash - (locked_orders_val if cash_source == "LiveAPI" else 0.0)), 2)
+    else:
+        avail_withdraw = 0.0
+
+    total_eq = round(raw_live_cash + positions_val, 2)
     update_target_archive_status(total_eq)
 
-    STATE["treasury_pusd"] = round(cash_usd, 2)
+    STATE["treasury_pusd"] = round(raw_live_cash, 2)
+    STATE["available_to_withdraw_usd"] = avail_withdraw
+    STATE["locked_orders_usd"] = round(locked_orders_val, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = total_eq
     STATE["active_positions"] = combined_active
@@ -615,7 +624,7 @@ def sync_stark7200_portfolio():
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
         f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}) | "
-        f"Cash({cash_source})=${cash_usd:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
+        f"AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
     )
 
     try:
@@ -687,6 +696,11 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, "Invalid MetaMask 0x address."
     if amount_usd <= 0:
         return False, "Amount must be greater than $0."
+
+    sync_stark7200_portfolio()
+    avail = float(STATE.get("available_to_withdraw_usd", 0.0) or 0.0)
+    if avail > 0 and amount_usd > avail + 0.01:
+        return False, f"Amount ${amount_usd:.2f} exceeds Available to Withdraw ${avail:.2f}."
 
     try:
         from web3 import Web3
@@ -786,6 +800,8 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         tx_hex = tx_hash.hex()
         add_log("FILLS", f"METAMASK WITHDRAWAL SENT: ${amount_usd:.2f} {token_choice} -> {to_address[:10]}.. | Tx: {tx_hex[:16]}..")
         push_activity("WITHDRAW", f"Sent ${amount_usd:.2f} {token_choice} to MetaMask", f"To: {to_address} | Tx: {tx_hex}", persistent=True)
+        time.sleep(2)
+        sync_stark7200_portfolio()
         return True, f"https://polygonscan.com/tx/{tx_hex}"
     except Exception as e:
         err_msg = str(e)
@@ -880,7 +896,7 @@ def ask_chief_ceo_brain(user_msg):
         "live_trading_active": STATE["live_trading_active"],
         "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"]},
         "health_check": STATE["health_check"],
-        "deposit_wallet": PROXY_WALLET,
+        "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
         "total_equity_usd": STATE["total_equity_usd"],
@@ -1033,7 +1049,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev):
 
 def stark_ai_worker():
     time.sleep(2)
-    add_log("CHIEF", "Stark v12.2 (Conf>=68% Max $0.42 + Instant Table & Persistent Orders) booting...")
+    add_log("CHIEF", "Stark v12.3 (Real-Time Withdraw Balance + Withdraw-Only Desk) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1048,7 +1064,7 @@ def stark_ai_worker():
     sync_stark7200_portfolio()
     push_activity(
         "WALLET SYNC",
-        f"Stark Connected | Cash: ${STATE['treasury_pusd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
+        f"Stark Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"]}
@@ -1130,7 +1146,6 @@ def stark_ai_worker():
                         bought_tokens.add(c["token_yes"])
                         placed_order = True
 
-                        # Record immediately so table & activity card stay visible
                         STATE["session_orders"].insert(
                             0,
                             {
@@ -1176,7 +1191,7 @@ def stark_ai_worker():
                 tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f}"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups) | Target: {tgt_state} | Cash: ${STATE['treasury_pusd']:.2f}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups) | AvailWithdraw: ${STATE['available_to_withdraw_usd']:.2f} | Target: {tgt_state}",
                 )
             except Exception as e:
                 err_str = str(e)
@@ -1190,7 +1205,7 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v12.2 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v12.3 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
     body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
@@ -1223,10 +1238,8 @@ DASHBOARD_HTML = """
     .pill-closed { background:#1e293b; color:#cbd5e1; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
 
     .vault-box { background:#060d1b; border:1px solid #1e3a5f; border-radius:6px; padding:10px; margin-top:12px; }
-    .vault-tabs { display:flex; gap:6px; margin-bottom:10px; }
-    .vtab { flex:1; background:#0f172a; color:#94a3b8; border:1px solid #334155; padding:6px; border-radius:4px; cursor:pointer; font-weight:bold; font-size:11px; }
-    .vtab.active { background:#ea580c; color:#fff; border-color:#fb923c; }
-    .addr-pill { background:#030712; border:1px dashed #fb923c; color:#fde68a; padding:7px; border-radius:4px; font-size:11px; word-break:break-all; margin:6px 0; }
+    .avail-banner { display:flex; justify-content:space-between; align-items:center; background:#071829; border:1px solid #0284c7; border-radius:4px; padding:7px 9px; margin-bottom:8px; font-size:11.5px; }
+    .avail-banner strong { color:#34d399; font-size:13px; }
     .w-input { width:100%; box-sizing:border-box; background:#030712; border:1px solid #334155; color:#f8fafc; padding:7px; border-radius:4px; font-family:inherit; font-size:11.5px; margin-bottom:7px; }
 
     .act-list { max-height:195px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
@@ -1258,7 +1271,7 @@ DASHBOARD_HTML = """
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.2</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.3</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
     <div style="display:flex; gap:8px;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
@@ -1268,8 +1281,8 @@ DASHBOARD_HTML = """
   <div class="diag-bar" id="diagBar">🔍 Wallet & API Diagnostic: Loading...</div>
 
   <div class="kpis">
-    <div class="kpi"><small>FREE CASH + IN-TRADES VALUE</small><strong id="treasury">Syncing...</strong></div>
-    <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#34d399;">$0.00</strong></div>
+    <div class="kpi"><small>AVAILABLE TO WITHDRAW (LIVE)</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
+    <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
     <div class="kpi"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
     <div class="kpi"><small>SAVED RISK RULES</small><strong id="riskRules" style="color:#34d399; font-size:13px;">Conf >=68% | Max $0.42</strong></div>
   </div>
@@ -1299,40 +1312,25 @@ DASHBOARD_HTML = """
       </div>
 
       <div class="vault-box">
-        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 DEPOSIT & WITHDRAW DESK (POLYGON)</h3>
-        <div class="vault-tabs">
-          <button id="tabDep" class="vtab active" onclick="switchVaultTab('dep')">⬇ Deposit Wallet</button>
-          <button id="tabWit" class="vtab" onclick="switchVaultTab('wit')">⬆ Withdraw to MetaMask</button>
+        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 WITHDRAW TO METAMASK (POLYGON)</h3>
+        <div class="avail-banner">
+          <span>Available to Withdraw:</span>
+          <strong id="panelAvailWithdraw">$0.00</strong>
         </div>
-
-        <div id="panelDep">
-          <div style="font-size:11px; color:#94a3b8;">Active Polymarket Deposit/Funder Address (<strong style="color:#fb923c;">POLY_1271</strong>):</div>
-          <div class="addr-pill" id="depAddr">{{ proxy_wallet }}</div>
-          <div style="display:flex; gap:8px; align-items:center;">
-            <img id="depQr" src="https://api.qrserver.com/v1/create-qr-code/?size=74x74&data={{ proxy_wallet }}" alt="QR" style="border-radius:4px; border:1px solid #334155;"/>
-            <div style="flex:1;">
-              <button style="width:100%; margin-bottom:5px; background:#ea580c;" onclick="copyDepositAddr()">📋 Copy Address</button>
-              <div id="copyStatus" style="font-size:10.5px; color:#34d399;"></div>
-            </div>
-          </div>
+        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
+          <span style="font-size:10.5px; color:#94a3b8;">Target MetaMask Address:</span>
+          <button type="button" style="padding:3px 7px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use My MetaMask</button>
         </div>
-
-        <div id="panelWit" style="display:none;">
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-            <span style="font-size:10.5px; color:#94a3b8;">Target MetaMask Address:</span>
-            <button type="button" style="padding:3px 7px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use My MetaMask</button>
-          </div>
-          <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address (Polygon)..." />
-          <div style="display:flex; gap:6px;">
-            <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1;" />
-            <select class="w-input" id="witTok" style="width:95px;">
-              <option value="USDC.e">USDC.e</option>
-              <option value="USDC">USDC</option>
-            </select>
-          </div>
-          <button style="width:100%; background:#ea580c;" onclick="submitWithdraw()">🦊 Withdraw to MetaMask</button>
-          <div id="witStatus" style="font-size:10.5px; color:#fde68a; margin-top:5px; word-break:break-all;"></div>
+        <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address (Polygon)..." />
+        <div style="display:flex; gap:6px;">
+          <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1;" />
+          <select class="w-input" id="witTok" style="width:95px;">
+            <option value="USDC.e">USDC.e</option>
+            <option value="USDC">USDC</option>
+          </select>
         </div>
+        <button style="width:100%; background:#ea580c;" onclick="submitWithdraw()">🦊 Withdraw to MetaMask</button>
+        <div id="witStatus" style="font-size:10.5px; color:#fde68a; margin-top:5px; word-break:break-all;"></div>
       </div>
     </div>
 
@@ -1397,19 +1395,6 @@ let lastChatLen = 0;
 let mySignerAddr = '';
 const AGENTS = ['SCAN', 'MODELS', 'RISK', 'FILLS', 'SIZE', 'METAR', 'CHIEF'];
 let visualCycleIdx = 0;
-
-function switchVaultTab(tab) {
-  document.getElementById('panelDep').style.display = tab === 'dep' ? 'block' : 'none';
-  document.getElementById('panelWit').style.display = tab === 'wit' ? 'block' : 'none';
-  document.getElementById('tabDep').classList.toggle('active', tab === 'dep');
-  document.getElementById('tabWit').classList.toggle('active', tab === 'wit');
-}
-
-function copyDepositAddr() {
-  const addr = document.getElementById('depAddr').innerText.trim();
-  navigator.clipboard.writeText(addr);
-  document.getElementById('copyStatus').innerText = '✅ Copied Deposit Address!';
-}
 
 async function fillMyMetaMask() {
   if (window.ethereum) {
@@ -1485,14 +1470,13 @@ async function refresh() {
   const res = await fetch('/api/state');
   const d = await res.json();
   if (d.signer_wallet) mySignerAddr = d.signer_wallet;
-  if (d.proxy_wallet) {
-    document.getElementById('depAddr').innerText = d.proxy_wallet;
-  }
   document.getElementById('status').innerText = d.live_trading_active ? 'LIVE TRADING' : d.status;
   document.getElementById('diagBar').innerText = '🔍 ' + d.diagnostic_note;
+  const availW = (d.available_to_withdraw_usd !== undefined ? d.available_to_withdraw_usd : d.treasury_pusd);
   const eqVal = (d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd));
-  document.getElementById('treasury').innerText = `$${d.treasury_pusd.toFixed(2)} Cash | $${d.portfolio_value_usd.toFixed(2)} Trades`;
-  document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)}`;
+  document.getElementById('availWithdraw').innerText = `$${availW.toFixed(2)}`;
+  document.getElementById('panelAvailWithdraw').innerText = `$${availW.toFixed(2)} (Synced ${d.last_sync_utc || 'Live'})`;
+  document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} (Trades $${d.portfolio_value_usd.toFixed(2)})`;
   document.getElementById('targetLbl').innerText = d.vault_locked ? 'TARGET ARCHIVED (LOCKED)' : 'OWNER TARGET FLOOR';
   document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2) + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
   const minConfPct = Math.round((d.min_confidence || 0.68) * 100);
@@ -1593,7 +1577,7 @@ refresh();
 
 @app.route("/")
 def index():
-    return render_template_string(DASHBOARD_HTML, proxy_wallet=PROXY_WALLET)
+    return render_template_string(DASHBOARD_HTML)
 
 
 @app.route("/api/state")
