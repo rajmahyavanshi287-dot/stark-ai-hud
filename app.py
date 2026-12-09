@@ -24,7 +24,7 @@ VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.60"))
 POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
     "Accept": "application/json",
     "Origin": "https://polymarket.com",
     "Referer": "https://polymarket.com/",
@@ -98,6 +98,7 @@ STATE = {
     "locked_orders_usd": 0.00,
     "portfolio_value_usd": 0.00,
     "total_equity_usd": 0.00,
+    "unrealized_pnl_total": 0.00,
     "capital_flow": {
         "cash_ratio_pct": 0.0,
         "exposure_pct": 0.0,
@@ -144,7 +145,7 @@ STATE = {
     "signer_wallet": "",
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
-    "diagnostic_note": "Connecting Stark v12.8...",
+    "diagnostic_note": "Connecting Stark v13.0...",
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -160,7 +161,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark v12.8 live hai! Ab aap chat se hi min_edge_score aur max_exposure_pct live badal sakte hain—jaise 'min edge score 1.35 karo' ya 'max exposure 50% karo'."
+            "text": "Boss, Stark v13.0 live hai! Ab open trades ka Live P/L real-time CLOB midpoint/last-trade price ke saath sync hota dikhega."
         }
     ],
 }
@@ -193,6 +194,40 @@ def push_activity(badge, title, detail, persistent=False):
         else:
             STATE["live_activity_feed"].insert(0, item)
             STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
+
+
+def fetch_live_token_price(token_id, fallback_price):
+    """Fetches real-time CLOB midpoint or last-trade price for accurate live P/L."""
+    if not token_id:
+        return round(float(fallback_price or 0.0), 4)
+    try:
+        r_mid = requests.get(
+            f"https://clob.polymarket.com/midpoint?token_id={token_id}",
+            headers=BROWSER_HEADERS,
+            timeout=3,
+        )
+        if r_mid.status_code == 200:
+            js = r_mid.json()
+            for k in ("mid", "midpoint", "price"):
+                if js.get(k) is not None and float(js.get(k) or 0) > 0:
+                    return round(float(js[k]), 4)
+    except Exception:
+        pass
+
+    try:
+        r_lt = requests.get(
+            f"https://clob.polymarket.com/last-trade-price?token_id={token_id}",
+            headers=BROWSER_HEADERS,
+            timeout=3,
+        )
+        if r_lt.status_code == 200:
+            js = r_lt.json()
+            if js.get("price") is not None and float(js.get("price") or 0) > 0:
+                return round(float(js["price"]), 4)
+    except Exception:
+        pass
+
+    return round(float(fallback_price or 0.0), 4)
 
 
 def update_capital_flow_metrics(cash_usd, positions_val, total_eq):
@@ -774,6 +809,7 @@ def sync_stark7200_portfolio():
     seen_tokens = set()
     positions_val = 0.0
     locked_orders_val = 0.0
+    live_pnl_sum = 0.0
 
     try:
         resp = requests.get(
@@ -802,15 +838,19 @@ def sync_stark7200_portfolio():
                 if not asset_id or size <= 0 or asset_id in seen_tokens:
                     continue
                 avg_price = float(item.get("avgPrice") or item.get("avg_price") or item.get("entry_price") or 0.15)
-                cur_price = float(item.get("curPrice") or item.get("cur_price") or item.get("current_price") or avg_price)
+                api_cur_price = float(item.get("curPrice") or item.get("cur_price") or item.get("current_price") or avg_price)
+                live_px = fetch_live_token_price(asset_id, api_cur_price)
+                cur_price = live_px if live_px > 0 else api_cur_price
+
                 title = str(item.get("title") or item.get("question") or item.get("market_slug") or "Active Position")[:46]
                 outcome = str(item.get("outcome") or "")
                 if outcome:
                     title = f"{title[:36]} ({outcome})"
                 stake = round(size * avg_price, 2)
-                cur_val = round(float(item.get("currentValue") or item.get("current_value") or (size * cur_price)), 2)
-                pnl = round(float(item.get("cashPnl") or item.get("cash_pnl") or ((cur_price - avg_price) * size)), 2)
+                cur_val = round(size * cur_price, 2)
+                pnl = round((cur_price - avg_price) * size, 2)
                 positions_val += cur_val
+                live_pnl_sum += pnl
                 combined_active.append(
                     {
                         "token_id": asset_id,
@@ -844,6 +884,15 @@ def sync_stark7200_portfolio():
                 orig_size = float(o.get("original_size") or o.get("size") or 0)
                 matched_size = float(o.get("size_matched") or 0)
                 rem_size = max(0.0, orig_size - matched_size) if orig_size > 0 else 0.0
+
+                if matched_size > 0 and price > 0:
+                    live_px = fetch_live_token_price(oid, price)
+                    matched_pnl = round((live_px - price) * matched_size, 2)
+                    live_pnl_sum += matched_pnl
+                else:
+                    live_px = fetch_live_token_price(oid, price)
+                    matched_pnl = 0.0
+
                 if rem_size > 0:
                     locked_val = round(price * rem_size, 2)
                     positions_val += locked_val
@@ -858,11 +907,11 @@ def sync_stark7200_portfolio():
                             "market": known_title,
                             "shares": round(rem_size, 1),
                             "entry_price": round(price, 2),
-                            "current_price": round(price, 2),
+                            "current_price": round(live_px, 2),
                             "stake": locked_val,
                             "value": locked_val,
                             "target": STATE["auto_tp_price"],
-                            "unrealized_pnl": 0.0,
+                            "unrealized_pnl": matched_pnl,
                         }
                     )
                     seen_tokens.add(oid)
@@ -872,10 +921,15 @@ def sync_stark7200_portfolio():
     for so in STATE["session_orders"]:
         tid = so.get("token_id", "")
         if tid and tid not in seen_tokens:
+            entry_p = float(so.get("entry_price", 0) or 0)
+            live_px = fetch_live_token_price(tid, entry_p)
             val = round(float(so.get("value", 0)), 2)
             positions_val += val
             locked_orders_val += val
-            combined_active.append(so)
+            row_copy = dict(so)
+            row_copy["current_price"] = round(live_px, 2)
+            row_copy["unrealized_pnl"] = 0.0
+            combined_active.append(row_copy)
             seen_tokens.add(tid)
 
     raw_live_cash = max(clob_usd, onchain_usd, api_cash)
@@ -895,6 +949,7 @@ def sync_stark7200_portfolio():
     STATE["locked_orders_usd"] = round(locked_orders_val, 2)
     STATE["portfolio_value_usd"] = round(positions_val, 2)
     STATE["total_equity_usd"] = total_eq
+    STATE["unrealized_pnl_total"] = round(live_pnl_sum, 2)
     update_capital_flow_metrics(raw_live_cash, positions_val, total_eq)
     update_target_archive_status(total_eq)
 
@@ -913,7 +968,7 @@ def sync_stark7200_portfolio():
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
         f"Stark(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
-        f"AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Positions=${positions_val:.2f} | Total=${total_eq:.2f}"
+        f"LivePnL=${live_pnl_sum:+.2f} | AvailWithdraw=${avail_withdraw:.2f} | Cash({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f}"
     )
 
     try:
@@ -1197,6 +1252,7 @@ def ask_chief_ceo_brain(user_msg):
         "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
         "free_cash_balance_usd": STATE["treasury_pusd"],
         "in_trades_portfolio_value_usd": STATE["portfolio_value_usd"],
+        "unrealized_pnl_total_usd": STATE["unrealized_pnl_total"],
         "total_equity_usd": STATE["total_equity_usd"],
         "target_floor_usd": STATE["target_floor"],
         "target_archived": STATE["vault_locked"],
@@ -1377,7 +1433,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_ai_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark v12.8 (Live Chat Edge/Exposure Controls + Capital Flow Guard) booting...")
+    add_log("CHIEF", "Stark v13.0 (Real-Time Live P/L + Clean Layout + Live Edge/Exposure Controls) booting...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1562,7 +1618,7 @@ def stark_ai_worker():
                 tgt_state = "ARCHIVED" if STATE["vault_locked"] else f"${STATE['total_equity_usd']:.2f}/${STATE['target_floor']:.2f}"
                 add_log(
                     "CHIEF",
-                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | {guard['last_decision']} | Target: {tgt_state}",
+                    f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | LivePnL:${STATE['unrealized_pnl_total']:+.2f} | Target: {tgt_state}",
                 )
             except Exception as e:
                 err_str = str(e)
@@ -1576,47 +1632,54 @@ DASHBOARD_HTML = """
 <!DOCTYPE html>
 <html>
 <head>
-  <title>STARK v12.8 — Self-Evolving 6-Agent Weather Desk</title>
+  <title>STARK v13.0 — Self-Evolving 6-Agent Weather Desk</title>
   <style>
-    body { background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:16px; }
-    .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:12px; flex-wrap:wrap; gap:10px; }
-    .badge { background:#064e3b; color:#34d399; padding:4px 10px; border-radius:4px; font-weight:bold; }
-    .kpis { display:grid; grid-template-columns: repeat(4, 1fr); gap:12px; margin-top:14px; }
-    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:10px 14px; }
-    .kpi small { color:#94a3b8; font-size:11px; display:block; }
-    .kpi strong { font-size:17px; color:#f8fafc; }
-    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:7px 12px; border-radius:6px; font-size:11.5px; margin-top:10px; word-break:break-all; }
-    .main-grid { display:grid; grid-template-columns: 1fr 1.65fr 1fr; gap:14px; margin-top:14px; }
-    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:14px; }
-    h3 { margin-top:0; color:#38bdf8; font-size:12px; letter-spacing:1.1px; border-bottom:1px solid #1e293b; padding-bottom:7px; text-transform:uppercase; }
+    * { box-sizing: border-box; }
+    html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
+    .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:10px; flex-wrap:wrap; gap:8px; }
+    .badge { background:#064e3b; color:#34d399; padding:4px 9px; border-radius:4px; font-weight:bold; font-size:11px; }
+    .kpis { display:grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap:10px; margin-top:10px; }
+    .kpi { background:linear-gradient(145deg,#091020,#0f172a); border:1px solid #1e293b; border-left:3px solid #38bdf8; border-radius:6px; padding:9px 12px; min-width:0; }
+    .kpi small { color:#94a3b8; font-size:10.5px; display:block; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .kpi strong { font-size:15.5px; color:#f8fafc; display:block; margin-top:2px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+    .diag-bar { background:#0f172a; border:1px solid #334155; color:#fde68a; padding:6px 10px; border-radius:6px; font-size:11px; margin-top:8px; overflow-wrap:anywhere; }
 
-    .excel-wrap { overflow-x:auto; border:1px solid #334155; border-radius:4px; background:#050b16; }
-    .excel-table { width:100%; border-collapse:collapse; font-family:'Segoe UI', Tahoma, sans-serif; font-size:12px; }
+    .main-grid { display:grid; grid-template-columns: minmax(290px, 1.08fr) minmax(400px, 1.52fr) minmax(290px, 1.05fr); gap:12px; margin-top:12px; align-items:start; }
+    .card { background:#091020; border:1px solid #1e293b; border-radius:8px; padding:12px; min-width:0; overflow:hidden; }
+    h3 { margin:0 0 8px 0; color:#38bdf8; font-size:11.5px; letter-spacing:0.9px; border-bottom:1px solid #1e293b; padding-bottom:6px; text-transform:uppercase; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+    .core-wrap { background:#050b16; border:1px solid #1e293b; border-radius:6px; padding:6px; }
+    .active-pill { font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px 8px; border-radius:4px; border:1px solid #1e293b; margin-top:8px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+
+    .excel-wrap { overflow-x:auto; border:1px solid #334155; border-radius:4px; background:#050b16; max-width:100%; }
+    .excel-table { width:100%; border-collapse:collapse; font-family:'Segoe UI', Tahoma, sans-serif; font-size:11.5px; }
     .excel-table thead th {
-      background:#162238; color:#93c5fd; font-weight:700; font-size:11px;
-      text-transform:uppercase; letter-spacing:0.5px; padding:8px 10px;
+      background:#162238; color:#93c5fd; font-weight:700; font-size:10.5px;
+      text-transform:uppercase; letter-spacing:0.4px; padding:6px 8px;
       border:1px solid #334155; white-space:nowrap;
     }
     .excel-table tbody td {
-      padding:7px 10px; border:1px solid #263349; color:#e2e8f0; vertical-align:middle;
+      padding:6px 8px; border:1px solid #263349; color:#e2e8f0; vertical-align:middle;
     }
     .excel-table tbody tr:nth-child(even) { background:#0a1324; }
     .excel-table tbody tr:hover { background:#13233f; }
     .num { text-align:right; font-family:'Courier New', monospace; font-weight:600; white-space:nowrap; }
     .pos { color:#34d399; font-weight:bold; }
     .neg { color:#f87171; font-weight:bold; }
-    .pill-open { background:#064e3b; color:#34d399; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
-    .pill-closed { background:#1e293b; color:#cbd5e1; padding:3px 7px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
+    .pill-open { background:#064e3b; color:#34d399; padding:2px 6px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
+    .pill-closed { background:#1e293b; color:#cbd5e1; padding:2px 6px; border-radius:3px; font-size:10px; font-weight:bold; white-space:nowrap; }
 
-    .vault-box { background:#060d1b; border:1px solid #1e3a5f; border-radius:6px; padding:10px; margin-top:12px; }
-    .avail-banner { display:flex; justify-content:space-between; align-items:center; background:#071829; border:1px solid #0284c7; border-radius:4px; padding:7px 9px; margin-bottom:8px; font-size:11.5px; }
-    .avail-banner strong { color:#34d399; font-size:13px; }
-    .w-input { width:100%; box-sizing:border-box; background:#030712; border:1px solid #334155; color:#f8fafc; padding:7px; border-radius:4px; font-family:inherit; font-size:11.5px; margin-bottom:7px; }
+    .vault-box { background:#060d1b; border:1px solid #1e3a5f; border-radius:6px; padding:9px; margin-top:10px; }
+    .avail-banner { display:flex; justify-content:space-between; align-items:center; gap:6px; background:#071829; border:1px solid #0284c7; border-radius:4px; padding:6px 8px; margin-bottom:7px; font-size:11px; }
+    .avail-banner strong { color:#34d399; font-size:12px; white-space:nowrap; }
+    .w-input { width:100%; background:#030712; border:1px solid #334155; color:#f8fafc; padding:6px 8px; border-radius:4px; font-family:inherit; font-size:11px; margin-bottom:6px; }
 
-    .act-list { max-height:195px; overflow-y:auto; display:flex; flex-direction:column; gap:6px; }
-    .act-item { background:#060e1f; border:1px solid #1e293b; border-left:3px solid #34d399; padding:6px 8px; border-radius:4px; font-size:11px; }
+    .act-list { max-height:145px; overflow-y:auto; display:flex; flex-direction:column; gap:5px; }
+    .act-item { background:#060e1f; border:1px solid #1e293b; border-left:3px solid #34d399; padding:5px 8px; border-radius:4px; font-size:10.5px; overflow-wrap:anywhere; }
     .act-item.order-pin { border-left:3px solid #f59e0b; background:#0c162c; }
-    .act-item small { color:#64748b; display:block; font-size:10px; }
+    .act-item small { color:#64748b; display:block; font-size:9.5px; }
+
+    .sec-gap { margin-top:10px; }
 
     @keyframes dashFlow { to { stroke-dashoffset: -24; } }
     @keyframes corePulse {
@@ -1630,20 +1693,26 @@ DASHBOARD_HTML = """
     .agent-node.node-active { animation: corePulse 1.3s ease-in-out infinite; }
     .orbit-ring { transform-box: fill-box; transform-origin: center; animation: ringRotate 18s linear infinite; }
 
-    button { background:#0284c7; color:white; border:none; padding:7px 11px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:12px; }
+    button { background:#0284c7; color:white; border:none; padding:6px 10px; border-radius:4px; cursor:pointer; font-family:inherit; font-weight:bold; font-size:11.5px; white-space:nowrap; }
     button:disabled { opacity: 0.6; cursor: not-allowed; }
-    .logbox { height:135px; overflow-y:auto; font-size:11px; line-height:1.45; color:#94a3b8; background:#040812; padding:8px; border-radius:4px; border:1px solid #1e293b; }
-    .chatbox { height:380px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:10px; }
-    .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:85%; font-size:12px; }
-    .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:90%; font-size:12px; border-left:3px solid #38bdf8; white-space:pre-wrap; }
-    .chat-input { display:flex; gap:6px; }
-    .chat-input input { flex:1; background:#040812; border:1px solid #334155; color:#f8fafc; padding:8px; border-radius:4px; font-family:inherit; font-size:12px; }
+    .logbox { height:105px; overflow-y:auto; font-size:10.5px; line-height:1.4; color:#94a3b8; background:#040812; padding:7px; border-radius:4px; border:1px solid #1e293b; overflow-wrap:anywhere; }
+    .chatbox { height:430px; overflow-y:auto; display:flex; flex-direction:column; gap:8px; margin-bottom:8px; padding-right:2px; }
+    .msg-owner { background:#1e293b; color:#f8fafc; padding:8px 10px; border-radius:6px; align-self:flex-end; max-width:92%; font-size:11.5px; overflow-wrap:anywhere; }
+    .msg-ceo { background:#0c4a6e; color:#e0f2fe; padding:8px 10px; border-radius:6px; align-self:flex-start; max-width:95%; font-size:11.5px; border-left:3px solid #38bdf8; white-space:pre-wrap; overflow-wrap:anywhere; }
+    .chat-input { display:flex; gap:6px; width:100%; }
+    .chat-input input { flex:1; min-width:0; background:#040812; border:1px solid #334155; color:#f8fafc; padding:7px 8px; border-radius:4px; font-family:inherit; font-size:11.5px; }
+
+    @media (max-width: 1120px) {
+      .main-grid { grid-template-columns: 1fr; }
+      .kpis { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+      .chatbox { height:280px; }
+    }
   </style>
 </head>
 <body>
   <div class="topbar">
-    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v12.8</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
-    <div style="display:flex; gap:8px;">
+    <div><strong>⚡ STARK // SELF-EVOLVING 6-AGENT DESK v13.0</strong> &nbsp;<span class="badge" id="status">LIVE</span></div>
+    <div style="display:flex; gap:8px; flex-wrap:wrap;">
       <button id="syncBtn" onclick="forceSyncNow()" style="background:#059669;">🔄 Sync Wallet Now</button>
       <button onclick="window.location='/download_tax'">📊 Auto-Tax Excel (.xlsx)</button>
     </div>
@@ -1654,54 +1723,56 @@ DASHBOARD_HTML = """
   <div class="kpis">
     <div class="kpi"><small>AVAILABLE TO WITHDRAW (LIVE)</small><strong id="availWithdraw" style="color:#34d399;">$0.00</strong></div>
     <div class="kpi"><small>TOTAL ACCOUNT EQUITY</small><strong id="totalEquity" style="color:#f8fafc;">$0.00</strong></div>
-    <div class="kpi"><small id="targetLbl">OWNER TARGET FLOOR</small><strong id="targetFloor">$200.00</strong></div>
-    <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Edge>=1.15 | Max65%</strong></div>
+    <div class="kpi"><small id="livePnlLbl">LIVE OPEN P/L (REAL-TIME)</small><strong id="livePnlKpi" style="color:#34d399;">+$0.00</strong></div>
+    <div class="kpi"><small id="deadlineLbl">EDGE & EXPOSURE GUARD</small><strong id="deadlinePace" style="color:#38bdf8; font-size:13px;">Edge>=1.15 | Max 65%</strong></div>
   </div>
 
   <div class="main-grid">
     <div class="card">
       <h3>⬡ 6-AGENT NEURAL CORE</h3>
-      <svg viewBox="0 0 320 270" width="100%" height="215">
-        <circle class="orbit-ring" cx="160" cy="135" r="112" fill="none" stroke="#1e293b" stroke-width="1" stroke-dasharray="4 8"/>
-        <line id="beam-SCAN" class="neural-line" x1="160" y1="38" x2="160" y2="135" stroke="#38bdf8" stroke-width="2"/>
-        <line id="beam-MODELS" class="neural-line" x1="245" y1="86" x2="160" y2="135" stroke="#a855f7" stroke-width="2"/>
-        <line id="beam-RISK" class="neural-line" x1="245" y1="184" x2="160" y2="135" stroke="#ef4444" stroke-width="2"/>
-        <line id="beam-FILLS" class="neural-line" x1="160" y1="232" x2="160" y2="135" stroke="#22c55e" stroke-width="2"/>
-        <line id="beam-SIZE" class="neural-line" x1="75" y1="184" x2="160" y2="135" stroke="#10b981" stroke-width="2"/>
-        <line id="beam-METAR" class="neural-line" x1="75" y1="86" x2="160" y2="135" stroke="#f59e0b" stroke-width="2"/>
+      <div class="core-wrap">
+        <svg viewBox="0 0 320 275" width="100%" height="255">
+          <circle class="orbit-ring" cx="160" cy="138" r="114" fill="none" stroke="#1e293b" stroke-width="1.2" stroke-dasharray="4 7"/>
+          <line id="beam-SCAN" class="neural-line" x1="160" y1="40" x2="160" y2="138" stroke="#38bdf8" stroke-width="2.2"/>
+          <line id="beam-MODELS" class="neural-line" x1="246" y1="88" x2="160" y2="138" stroke="#a855f7" stroke-width="2.2"/>
+          <line id="beam-RISK" class="neural-line" x1="246" y1="188" x2="160" y2="138" stroke="#ef4444" stroke-width="2.2"/>
+          <line id="beam-FILLS" class="neural-line" x1="160" y1="236" x2="160" y2="138" stroke="#22c55e" stroke-width="2.2"/>
+          <line id="beam-SIZE" class="neural-line" x1="74" y1="188" x2="160" y2="138" stroke="#10b981" stroke-width="2.2"/>
+          <line id="beam-METAR" class="neural-line" x1="74" y1="88" x2="160" y2="138" stroke="#f59e0b" stroke-width="2.2"/>
 
-        <g id="node-SCAN" class="agent-node"><polygon points="160,15 181,27 181,51 160,63 139,51 139,27" fill="#071324" stroke="#38bdf8" stroke-width="2"/><text x="160" y="42" fill="#38bdf8" font-size="9" text-anchor="middle" font-weight="bold">SCAN</text></g>
-        <g id="node-MODELS" class="agent-node"><polygon points="245,63 266,75 266,99 245,111 224,99 224,75" fill="#071324" stroke="#a855f7" stroke-width="2"/><text x="245" y="90" fill="#a855f7" font-size="8.5" text-anchor="middle" font-weight="bold">MODELS</text></g>
-        <g id="node-RISK" class="agent-node"><polygon points="245,159 266,171 266,195 245,207 224,195 224,171" fill="#071324" stroke="#ef4444" stroke-width="2"/><text x="245" y="186" fill="#ef4444" font-size="9" text-anchor="middle" font-weight="bold">RISK</text></g>
-        <g id="node-FILLS" class="agent-node"><polygon points="160,207 181,219 181,243 160,255 139,243 139,219" fill="#071324" stroke="#22c55e" stroke-width="2"/><text x="160" y="234" fill="#22c55e" font-size="9" text-anchor="middle" font-weight="bold">FILLS</text></g>
-        <g id="node-SIZE" class="agent-node"><polygon points="75,159 96,171 96,195 75,207 54,195 54,171" fill="#071324" stroke="#10b981" stroke-width="2"/><text x="75" y="186" fill="#10b981" font-size="9" text-anchor="middle" font-weight="bold">SIZE</text></g>
-        <g id="node-METAR" class="agent-node"><polygon points="75,63 96,75 96,99 75,111 54,99 54,75" fill="#071324" stroke="#f59e0b" stroke-width="2"/><text x="75" y="90" fill="#f59e0b" font-size="8.5" text-anchor="middle" font-weight="bold">METAR</text></g>
-        <g id="node-CHIEF" class="agent-node node-active"><polygon points="160,98 192,116 192,154 160,172 128,154 128,116" fill="#111827" stroke="#f8fafc" stroke-width="2.5"/><text x="160" y="132" fill="#f8fafc" font-size="10.5" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="144" fill="#34d399" font-size="8" text-anchor="middle">CEO CORE</text></g>
-      </svg>
-      <div style="font-size:11px; color:#94a3b8; text-align:center; background:#040812; padding:5px; border-radius:4px; border:1px solid #1e293b;">
+          <g id="node-SCAN" class="agent-node"><polygon points="160,15 182,27.5 182,52.5 160,65 138,52.5 138,27.5" fill="#071324" stroke="#38bdf8" stroke-width="2.2"/><text x="160" y="43" fill="#38bdf8" font-size="9.5" text-anchor="middle" font-weight="bold">SCAN</text></g>
+          <g id="node-MODELS" class="agent-node"><polygon points="246,63 268,75.5 268,100.5 246,113 224,100.5 224,75.5" fill="#071324" stroke="#a855f7" stroke-width="2.2"/><text x="246" y="91" fill="#a855f7" font-size="8.5" text-anchor="middle" font-weight="bold">MODELS</text></g>
+          <g id="node-RISK" class="agent-node"><polygon points="246,163 268,175.5 268,200.5 246,213 224,200.5 224,175.5" fill="#071324" stroke="#ef4444" stroke-width="2.2"/><text x="246" y="191" fill="#ef4444" font-size="9.5" text-anchor="middle" font-weight="bold">RISK</text></g>
+          <g id="node-FILLS" class="agent-node"><polygon points="160,211 182,223.5 182,248.5 160,261 138,248.5 138,223.5" fill="#071324" stroke="#22c55e" stroke-width="2.2"/><text x="160" y="239" fill="#22c55e" font-size="9.5" text-anchor="middle" font-weight="bold">FILLS</text></g>
+          <g id="node-SIZE" class="agent-node"><polygon points="74,163 96,175.5 96,200.5 74,213 52,200.5 52,175.5" fill="#071324" stroke="#10b981" stroke-width="2.2"/><text x="74" y="191" fill="#10b981" font-size="9.5" text-anchor="middle" font-weight="bold">SIZE</text></g>
+          <g id="node-METAR" class="agent-node"><polygon points="74,63 96,75.5 96,100.5 74,113 52,100.5 52,75.5" fill="#071324" stroke="#f59e0b" stroke-width="2.2"/><text x="74" y="91" fill="#f59e0b" font-size="8.5" text-anchor="middle" font-weight="bold">METAR</text></g>
+          <g id="node-CHIEF" class="agent-node node-active"><polygon points="160,99 194,118.5 194,157.5 160,177 126,157.5 126,118.5" fill="#111827" stroke="#f8fafc" stroke-width="2.6"/><text x="160" y="135" fill="#f8fafc" font-size="11" text-anchor="middle" font-weight="bold">CHIEF</text><text x="160" y="148" fill="#34d399" font-size="8.5" text-anchor="middle">CEO CORE</text></g>
+        </svg>
+      </div>
+      <div class="active-pill">
         ACTIVE MODULE: <strong id="activeAgentLabel" style="color:#34d399;">CHIEF</strong>
       </div>
 
       <div class="vault-box">
-        <h3 style="margin-bottom:8px; color:#fb923c;">🦊 WITHDRAW TO METAMASK (POLYGON)</h3>
+        <h3 style="margin-bottom:6px; color:#fb923c;">🦊 WITHDRAW TO METAMASK (POLYGON)</h3>
         <div class="avail-banner">
-          <span>Available to Withdraw:</span>
+          <span>Available:</span>
           <strong id="panelAvailWithdraw">$0.00</strong>
         </div>
-        <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:5px;">
-          <span style="font-size:10.5px; color:#94a3b8;">Target MetaMask Address:</span>
-          <button type="button" style="padding:3px 7px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use My MetaMask</button>
+        <div style="display:flex; justify-content:space-between; align-items:center; gap:4px; margin-bottom:5px;">
+          <span style="font-size:10px; color:#94a3b8;">MetaMask 0x Address:</span>
+          <button type="button" style="padding:2px 6px; font-size:10px; background:#334155;" onclick="fillMyMetaMask()">🦊 Use MetaMask</button>
         </div>
-        <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address (Polygon)..." />
+        <input class="w-input" id="witTo" placeholder="Paste MetaMask 0x Address..." />
         <div style="display:flex; gap:6px;">
-          <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1;" />
-          <select class="w-input" id="witTok" style="width:95px;">
+          <input class="w-input" id="witAmt" type="number" step="0.1" placeholder="Amount ($)" style="flex:1; min-width:0;" />
+          <select class="w-input" id="witTok" style="width:84px;">
             <option value="USDC.e">USDC.e</option>
             <option value="USDC">USDC</option>
           </select>
         </div>
         <button style="width:100%; background:#ea580c;" onclick="submitWithdraw()">🦊 Withdraw to MetaMask</button>
-        <div id="witStatus" style="font-size:10.5px; color:#fde68a; margin-top:5px; word-break:break-all;"></div>
+        <div id="witStatus" style="font-size:10px; color:#fde68a; margin-top:4px; overflow-wrap:anywhere;"></div>
       </div>
     </div>
 
@@ -1711,7 +1782,7 @@ DASHBOARD_HTML = """
         <div class="act-item">Syncing live wallet & market activity...</div>
       </div>
 
-      <h3 style="margin-top:14px;">🟢 LIVE OPEN POSITIONS & LIMIT ORDERS (<span id="openCount">0</span>)</h3>
+      <h3 class="sec-gap">🟢 LIVE OPEN POSITIONS & LIMIT ORDERS (<span id="openCount">0</span>)</h3>
       <div class="excel-wrap">
         <table class="excel-table">
           <thead>
@@ -1730,7 +1801,7 @@ DASHBOARD_HTML = """
         </table>
       </div>
 
-      <h3 style="margin-top:14px;">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
+      <h3 class="sec-gap">✅ CLOSED TRADES LEDGER (<span id="closedCount">0</span>)</h3>
       <div class="excel-wrap">
         <table class="excel-table">
           <thead>
@@ -1747,7 +1818,7 @@ DASHBOARD_HTML = """
         </table>
       </div>
 
-      <h3 style="margin-top:14px;">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
+      <h3 class="sec-gap">🖥️ LIVE NEURAL TERMINAL STREAM</h3>
       <div class="logbox" id="logs"></div>
     </div>
 
@@ -1755,7 +1826,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="e.g. min edge score 1.35 ya max exposure 50% karo..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="edge score / exposure / target / deadline..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -1846,10 +1917,13 @@ async function refresh() {
   const availW = (d.available_to_withdraw_usd !== undefined ? d.available_to_withdraw_usd : d.treasury_pusd);
   const eqVal = (d.total_equity_usd || (d.treasury_pusd + d.portfolio_value_usd));
   document.getElementById('availWithdraw').innerText = `$${availW.toFixed(2)}`;
-  document.getElementById('panelAvailWithdraw').innerText = `$${availW.toFixed(2)} (Synced ${d.last_sync_utc || 'Live'})`;
-  document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} (Trades $${d.portfolio_value_usd.toFixed(2)})`;
-  document.getElementById('targetLbl').innerText = d.vault_locked ? 'TARGET ARCHIVED (LOCKED)' : 'OWNER TARGET FLOOR';
-  document.getElementById('targetFloor').innerText = '$' + d.target_floor.toFixed(2) + (d.vault_locked ? ` (+$${(d.surplus_usd || 0).toFixed(2)})` : '');
+  document.getElementById('panelAvailWithdraw').innerText = `$${availW.toFixed(2)}`;
+  document.getElementById('totalEquity').innerText = `$${eqVal.toFixed(2)} ($${d.portfolio_value_usd.toFixed(2)})`;
+
+  const livePnl = Number(d.unrealized_pnl_total || 0);
+  const pnlEl = document.getElementById('livePnlKpi');
+  pnlEl.innerText = `${livePnl >= 0 ? '+' : ''}$${livePnl.toFixed(2)}`;
+  pnlEl.style.color = livePnl >= 0 ? '#34d399' : '#f87171';
 
   const og = d.opportunity_guard || {};
   const minEdge = (og.min_edge_score !== undefined ? og.min_edge_score : 1.15).toFixed(2);
@@ -1865,13 +1939,13 @@ async function refresh() {
     <div class="act-item order-pin">
       <small>${item.time} • <strong>📌 ${item.badge}</strong></small>
       <strong>${item.title}</strong>
-      <div style="color:#fde68a; font-size:10.5px;">${item.detail}</div>
+      <div style="color:#fde68a; font-size:10px;">${item.detail}</div>
     </div>`).join('');
   const normalHtml = (d.live_activity_feed || []).map(item => `
     <div class="act-item">
       <small>${item.time} • <strong>${item.badge}</strong></small>
       <strong>${item.title}</strong>
-      <div style="color:#94a3b8; font-size:10.5px;">${item.detail}</div>
+      <div style="color:#94a3b8; font-size:10px;">${item.detail}</div>
     </div>`).join('');
   if (pinnedHtml || normalHtml) {
     af.innerHTML = pinnedHtml + normalHtml;
