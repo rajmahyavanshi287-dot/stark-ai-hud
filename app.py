@@ -1183,6 +1183,26 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, err_msg[:140]
 
 
+# --- PATCH 1: live order-book info (tick size, min size, best bid/ask, neg-risk) ---
+def get_book_info(token_id):
+    r = requests.get(
+        f"https://clob.polymarket.com/book?token_id={token_id}",
+        headers=BROWSER_HEADERS,
+        timeout=4,
+    )
+    r.raise_for_status()
+    js = r.json()
+    bids = js.get("bids") or []
+    asks = js.get("asks") or []
+    best_bid = max((float(b["price"]) for b in bids), default=0.0)
+    best_ask = min((float(a["price"]) for a in asks), default=1.0)
+    tick = float(js.get("tick_size") or 0.01)
+    min_size = float(js.get("min_order_size") or 5)
+    neg_risk = bool(js.get("neg_risk", False))
+    return best_bid, best_ask, tick, min_size, neg_risk
+
+
+# --- PATCH 2: robust post-only limit order (no silent taker fallback) ---
 def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, post_only=True):
     if clob_direct is None:
         raise RuntimeError("Deposit CLOB client not initialized")
@@ -1193,29 +1213,39 @@ def send_polymarket_limit_order(asset_id, side_str, price_float, size_float, pos
     except Exception:
         from py_clob_client.order_builder.constants import BUY, SELL
 
-    side_const = BUY if side_str.upper() == "BUY" else SELL
-    clean_price = round(max(0.01, min(0.99, float(price_float))), 2)
-    clean_size = float(max(5, int(round(float(size_float)))))
+    is_buy = side_str.upper() == "BUY"
+    best_bid, best_ask, tick, min_size, neg_risk = get_book_info(asset_id)
+
+    price = float(price_float)
+    if post_only:
+        if is_buy:
+            price = min(price, best_ask - tick)   # stay below the best ask
+        else:
+            price = max(price, best_bid + tick)   # stay above the best bid
+    price = round(round(price / tick) * tick, 4)
+    if price < tick or price > 1 - tick:
+        raise ValueError(f"No valid post-only price (bid={best_bid}, ask={best_ask}, tick={tick})")
+
+    size = float(max(min_size, int(round(float(size_float)))))
 
     order_args = OrderArgs(
-        price=clean_price,
-        size=clean_size,
-        side=side_const,
+        price=price,
+        size=size,
+        side=BUY if is_buy else SELL,
         token_id=asset_id,
     )
 
     try:
         from py_clob_client_v2.clob_types import PartialCreateOrderOptions
-        signed = clob_direct.create_order(order_args, PartialCreateOrderOptions(tick_size="0.01"))
     except Exception:
-        signed = clob_direct.create_order(order_args)
+        from py_clob_client.clob_types import PartialCreateOrderOptions
+    signed = clob_direct.create_order(
+        order_args, PartialCreateOrderOptions(tick_size=str(tick), neg_risk=neg_risk)
+    )
 
     sig = inspect.signature(clob_direct.post_order)
     if "post_only" in sig.parameters:
-        try:
-            return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)
-        except Exception:
-            return clob_direct.post_order(signed, OrderType.GTC, post_only=False)
+        return clob_direct.post_order(signed, OrderType.GTC, post_only=post_only)  # no silent fallback
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
@@ -1501,6 +1531,9 @@ def stark_eoa_worker():
     last_weather_sync = 0
     last_health_sync = time.time()
 
+    # PATCH 3: markets whose order was rejected are skipped for 10 minutes
+    failed_until = {}
+
     while True:
         if STATE["status"] == "ACTIVE":
             try:
@@ -1586,6 +1619,8 @@ def stark_eoa_worker():
                             break
                         if c["score"] < min_score_req:
                             continue
+                        if failed_until.get(c["token_yes"], 0) > time.time():
+                            continue
                         if (
                             clob_direct is not None
                             and STATE["live_trading_active"]
@@ -1604,12 +1639,19 @@ def stark_eoa_worker():
                             if order_val > running_cash_budget:
                                 continue
 
-                            with order_lock:
-                                add_log(
-                                    "FILLS",
-                                    f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
-                                )
-                                res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
+                            try:
+                                with order_lock:
+                                    add_log(
+                                        "FILLS",
+                                        f"POST-ONLY LIMIT BUY {shares} @ ${limit_bid:.2f} ({c['payout_mult']}x) | {c['city_tag']} | {c['question'][:28]}",
+                                    )
+                                    res = send_polymarket_limit_order(c["token_yes"], "BUY", limit_bid, shares, post_only=True)
+                            except Exception as oe:
+                                failed_until[c["token_yes"]] = time.time() + 600
+                                full_err = str(oe)
+                                add_log("RISK", f"Order rejected: {full_err[:400]}")
+                                push_activity("ORDER ERR", "CLOB Order Response", full_err[:600], persistent=True)
+                                continue
 
                             bought_tokens.add(c["token_yes"])
                             orders_placed_this_cycle += 1
@@ -1670,8 +1712,8 @@ def stark_eoa_worker():
                 )
             except Exception as e:
                 err_str = str(e)
-                add_log("RISK", f"Order/Cycle err: {err_str[:140]}")
-                push_activity("ORDER ERR", "CLOB Order Response", err_str[:140], persistent=True)
+                add_log("RISK", f"Order/Cycle err: {err_str[:600]}")
+                push_activity("ORDER ERR", "CLOB Order Response", err_str[:600], persistent=True)
 
         time.sleep(STATE["cycle_sleep_sec"])
 
