@@ -1458,7 +1458,7 @@ def ask_chief_ceo_brain(user_msg):
             add_log("CHIEF", f"Live rule update: max_exposure_pct = {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
 
     tgt_match = re.search(
-        r"(?:target\s*(?:floor|goal)?\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)|(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:usd|dollars?)?)\s*(?:ka\s+)?target)",
+        r"(?:\b(?:target|goal|floor)\b[^\d$]{0,24}\$?\s*(\d+(?:\.\d+)?)|(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:usd|dollars?)?)[^\n]{0,24}\b(?:target|goal|floor)\b)",
         cmd,
     )
     if tgt_match:
@@ -1538,10 +1538,9 @@ def ask_chief_ceo_brain(user_msg):
 
     system_prompt = (
         "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
-        "Always address Boss with polite, respectful Hinglish ('Aap', 'Aapne', 'Aapka', 'Aapke')—NEVER use 'tu', 'tum', 'tune', 'teri', or 'tera'. "
-        "Keep language clean, composed, and professional—NEVER use coarse or street slang like 'phat gaye' (say 'phas gaye', 'loss hua', or 'reversal/stop hit hua' instead). "
-        "Only claim a target, deadline, or rule was updated if it appears in 'actions_executed_just_now' or matches LIVE_TELEMETRY; otherwise state the exact current telemetry honestly. "
-        "Keep accountability crystal clear: Boss is the owner and decision-maker; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades."
+        "Always address Boss politely with 'Aap', 'Aapne', 'Aapka', 'Aapke' in natural Hinglish, and keep wording clean and professional without coarse slang like 'phat gaye'. "
+        "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact. "
+        "Keep accountability clear: Boss is owner and answerable; Stark executes, flags blockers honestly, and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without random trades."
     )
 
     history = []
