@@ -183,6 +183,10 @@ last_closed_sync = 0.0
 _last_orders_err = {"msg": "", "ts": 0.0}
 
 
+def utc_now_str():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
 def add_log(agent, msg):
     STATE["active_agent"] = agent
     ts = datetime.now(timezone.utc).strftime("%H:%M:%S UTC")
@@ -294,7 +298,6 @@ def compute_deadline_plan():
     eq = float(STATE.get("total_equity_usd", 0.0) or 0.0)
     active_m, next_m, achieved = compute_compounding_milestone(eq)
 
-    # Track remaining toward active milestone; if base target is passed, track toward next open-ended milestone
     goal_ref = active_m if eq < tgt else next_m
     gap = round(max(0.0, goal_ref - eq), 2)
     prog_pct = round(min(100.0, (eq / goal_ref) * 100.0), 1) if goal_ref > 0 else 100.0
@@ -381,6 +384,38 @@ def compute_deadline_plan():
 
     STATE["deadline_plan"] = plan
     return plan
+
+
+def auto_adapt_rules_for_goal(explicit_edge_set=False, explicit_mode_set=False):
+    """Adjust ceo_mode and safe min_edge_score based on target & deadline pace without bypassing risk guards."""
+    plan = compute_deadline_plan()
+    urgency = plan.get("urgency", "ALWAYS_ON_24_7")
+    notes = []
+
+    if not explicit_mode_set:
+        rec_mode = plan.get("recommended_mode")
+        if rec_mode and STATE.get("ceo_mode") != rec_mode:
+            STATE["ceo_mode"] = rec_mode
+            notes.append(f"ceo_mode -> {rec_mode}")
+
+    if not explicit_edge_set:
+        if urgency in ("HIGH_SPRINT", "DEADLINE_PASSED_CONTINUE"):
+            target_edge = 0.95
+        elif urgency == "MODERATE_PACE":
+            target_edge = 1.05
+        elif urgency in ("TARGET_ACHIEVED_COMPOUNDING", "COMPOUND_BEYOND_TARGET"):
+            target_edge = 1.15
+        else:
+            target_edge = 1.15
+
+        cur_edge = float(STATE["opportunity_guard"].get("min_edge_score", 1.15) or 1.15)
+        if abs(cur_edge - target_edge) >= 0.01:
+            STATE["opportunity_guard"]["min_edge_score"] = target_edge
+            notes.append(f"min_edge_score -> {target_edge:.2f} ({urgency})")
+
+    if notes:
+        add_log("CHIEF", f"Auto-planned rules for target ${STATE['target_floor']:.2f}: " + ", ".join(notes))
+    return notes
 
 
 def parse_and_set_deadline(user_msg):
@@ -750,9 +785,9 @@ def call_gemini_brain(system_prompt, contents, max_tokens=360):
         "generationConfig": {"temperature": 0.65, "maxOutputTokens": max_tokens},
     }
     models_to_try = (
+        "gemini-3.5-flash-lite",
         "gemini-3.1-flash-lite-preview",
         "gemini-3-flash-preview",
-        "gemini-2.5-flash-lite",
     )
     for model_name in models_to_try:
         try:
@@ -922,6 +957,8 @@ def _sync_impl(force_closed=False):
     positions_val = 0.0
     locked_orders_val = 0.0
     live_pnl_sum = 0.0
+    now_ts = time.time()
+    filled_at_utc = utc_now_str()
 
     try:
         resp = requests.get(
@@ -963,6 +1000,22 @@ def _sync_impl(force_closed=False):
                 pnl = round((cur_price - avg_price) * size, 2)
                 positions_val += cur_val
                 live_pnl_sum += pnl
+
+                prev_limit = next(
+                    (s_ for s_ in STATE["session_orders"] if s_.get("token_id") == asset_id and s_.get("status_tag") == "OPEN LIMIT"),
+                    None,
+                )
+                if prev_limit and not prev_limit.get("filled_reported"):
+                    prev_limit["filled_reported"] = True
+                    placed_dt = prev_limit.get("placed_at_utc") or "Earlier"
+                    add_log("FILLS", f"LIMIT FILLED @ {filled_at_utc} (Placed {placed_dt}) | {title[:32]} | {round(size,1)} sh @ ${avg_price:.2f}")
+                    push_activity(
+                        "LIMIT FILLED",
+                        f"Executed at {filled_at_utc} | {round(size,1)} sh @ ${avg_price:.2f}",
+                        f"Placed: {placed_dt} | {title}",
+                        persistent=True,
+                    )
+
                 combined_active.append(
                     {
                         "token_id": asset_id,
@@ -1041,7 +1094,6 @@ def _sync_impl(force_closed=False):
         except Exception as e:
             add_log("RISK", f"order parse err: {str(e)[:100]}")
 
-    now_ts = time.time()
     kept_session = []
     for so in STATE["session_orders"]:
         tid = so.get("token_id", "")
@@ -1056,6 +1108,8 @@ def _sync_impl(force_closed=False):
             row_copy["unrealized_pnl"] = 0.0
             combined_active.append(row_copy)
             seen_tokens.add(tid)
+            kept_session.append(so)
+        elif so.get("status_tag") == "OPEN LIMIT" and not so.get("filled_reported") and (now_ts - created_at) <= 3600:
             kept_session.append(so)
     STATE["session_orders"] = kept_session
 
@@ -1371,16 +1425,21 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
 def ask_chief_ceo_brain(user_msg):
     cmd = user_msg.lower()
     action_notes = []
+    goal_or_deadline_changed = False
+    explicit_edge_set = False
+    explicit_mode_set = False
 
     dl_note = parse_and_set_deadline(user_msg)
     if dl_note:
         action_notes.append(dl_note)
+        goal_or_deadline_changed = True
 
     es_match = re.search(r"(?:min[_\s]*)?edge\s*score\s*[:=]?\s*(\d+(?:\.\d+)?)", cmd)
     if es_match:
         raw_es = float(es_match.group(1))
         if 0.25 <= raw_es <= 5.0:
             STATE["opportunity_guard"]["min_edge_score"] = round(raw_es, 2)
+            explicit_edge_set = True
             action_notes.append(f"min_edge_score updated to {STATE['opportunity_guard']['min_edge_score']:.2f}")
             add_log("CHIEF", f"Live rule update: min_edge_score = {STATE['opportunity_guard']['min_edge_score']:.2f}")
 
@@ -1408,14 +1467,21 @@ def ask_chief_ceo_brain(user_msg):
             STATE["target_archived_at"] = ""
             update_target_archive_status(STATE.get("total_equity_usd", 0.0))
             action_notes.append(f"Target Floor updated to ${new_t:.2f}")
+            goal_or_deadline_changed = True
             add_log("CHIEF", f"Target Floor set to ${new_t:.2f}")
 
     if "aggressive" in cmd or "sprint" in cmd:
         STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
+        explicit_mode_set = True
         action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
     elif "conservative" in cmd or "safe mode" in cmd:
         STATE["ceo_mode"] = "SPRINT_COMPOUND"
+        explicit_mode_set = True
         action_notes.append("CEO Mode set to SPRINT_COMPOUND")
+
+    if goal_or_deadline_changed:
+        auto_notes = auto_adapt_rules_for_goal(explicit_edge_set=explicit_edge_set, explicit_mode_set=explicit_mode_set)
+        action_notes.extend(auto_notes)
 
     if "pause" in cmd or "trading band" in cmd:
         STATE["status"] = "PAUSED"
@@ -1468,8 +1534,8 @@ def ask_chief_ceo_brain(user_msg):
 
     system_prompt = (
         "You are CHIEF, the conversational AI desk lead for Stark-EOA. Talk like a real, sharp, direct human colleague/CEO to your Owner (Boss) in natural Hinglish—never repeat a rigid status template or robotic checklist unless asked. "
-        "Keep accountability crystal clear: Boss is the owner and answerable; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades. "
-        "When opportunities are thin on a day, treat it calmly—no forced trades, compound when real edge shows up."
+        "When Boss gives a target or deadline and rules are auto-adapted, clearly tell Boss what rules were set to reach the goal before the deadline while keeping risk guards intact. "
+        "Keep accountability crystal clear: Boss is the owner and answerable; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades."
     )
 
     history = []
@@ -1626,9 +1692,9 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
         dynamic_cap = max(18.0, round(bal * 0.25, 2))
         stake = min(round(bal * 0.45, 2), round(max(min_order_cost, surplus * 0.25 * conf_scale), 2), dynamic_cap)
     else:
-        base_pct = (0.12 if payout_mult >= 7.0 else 0.18) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
+        base_pct = (0.14 if payout_mult >= 7.0 else 0.20) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.14
         stake = max(min_order_cost, round(bal * base_pct * conf_scale, 2))
-        stake = min(stake, round(bal * 0.45, 2), 8.0)
+        stake = min(stake, round(bal * 0.45, 2), 9.0)
 
     if bal < min_order_cost or stake < min_order_cost:
         return False, 0.0, f"FreeCash ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
@@ -1637,7 +1703,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Hybrid Limit/Market + Confidence Sizing + Cash Guard)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Balanced Limit/Market + Confidence Sizing + Cash Guard)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1680,6 +1746,8 @@ def stark_eoa_worker():
                 weather_markets = agent_scan_weather_markets()
                 candidates = []
                 orders_placed_this_cycle = 0
+                market_orders_this_cycle = 0
+                limit_orders_this_cycle = 0
                 running_cash_budget = float(STATE["treasury_pusd"])
 
                 for m in weather_markets:
@@ -1764,11 +1832,16 @@ def stark_eoa_worker():
                             if not approved:
                                 continue
 
-                            use_marketable = (c["score"] >= round(min_score_req + 0.35, 2) and c["ai_conf"] >= 0.78)
-                            order_mode = "MARKET" if use_marketable else "LIMIT"
+                            # Balance MARKET execution (fast fill) and LIMIT orders (maker liquidity / rewards)
+                            qualifies_market = (c["score"] >= round(min_score_req + 0.22, 2) and c["ai_conf"] >= 0.74)
+                            if qualifies_market and market_orders_this_cycle < 2 and not (orders_placed_this_cycle == 2 and limit_orders_this_cycle == 0):
+                                order_mode = "MARKET"
+                            else:
+                                order_mode = "LIMIT"
+
                             exec_px = (
                                 min(STATE["max_entry_price"], round(c["yes_price"] + 0.01, 2))
-                                if use_marketable
+                                if order_mode == "MARKET"
                                 else (max(0.05, round(c["yes_price"] - 0.01, 2)) if c["yes_price"] > 0.10 else c["yes_price"])
                             )
                             shares = max(5.0, float(int(round(stake / max(exec_px, 0.01)))))
@@ -1776,11 +1849,12 @@ def stark_eoa_worker():
                             if order_val > running_cash_budget:
                                 continue
 
+                            event_ts = utc_now_str()
                             try:
                                 with order_lock:
                                     add_log(
                                         "FILLS",
-                                        f"{order_mode} BUY {shares} @ ${exec_px:.2f} ({c['payout_mult']}x, conf {int(c['ai_conf']*100)}%) | {c['city_tag']} | {c['question'][:28]}",
+                                        f"{order_mode} BUY {shares} @ ${exec_px:.2f} ({c['payout_mult']}x, conf {int(c['ai_conf']*100)}%) | {event_ts} | {c['city_tag']} | {c['question'][:26]}",
                                     )
                                     res = send_polymarket_order(c["token_yes"], "BUY", exec_px, shares, order_mode=order_mode)
                             except Exception as oe:
@@ -1794,6 +1868,10 @@ def stark_eoa_worker():
                             if c["q_key"]:
                                 seen_markets.add(c["q_key"])
                             orders_placed_this_cycle += 1
+                            if order_mode == "MARKET":
+                                market_orders_this_cycle += 1
+                            else:
+                                limit_orders_this_cycle += 1
                             running_cash_budget = round(max(0.0, running_cash_budget - order_val), 2)
 
                             STATE["session_orders"].insert(
@@ -1801,7 +1879,9 @@ def stark_eoa_worker():
                                 {
                                     "token_id": c["token_yes"],
                                     "created_ts": time.time(),
-                                    "status_tag": "MARKET/LIVE" if use_marketable else "OPEN LIMIT",
+                                    "placed_at_utc": event_ts,
+                                    "filled_reported": False,
+                                    "status_tag": "MARKET/LIVE" if order_mode == "MARKET" else "OPEN LIMIT",
                                     "market": f"{c['question'][:40]} (YES)",
                                     "shares": round(shares, 1),
                                     "entry_price": round(exec_px, 2),
@@ -1813,13 +1893,14 @@ def stark_eoa_worker():
                                 },
                             )
 
+                            time_label = f"Executed at {event_ts}" if order_mode == "MARKET" else f"Placed at {event_ts} (fills when market hits ${exec_px:.2f})"
                             push_activity(
-                                f"{order_mode} ORDER PLACED",
-                                f"BUY {shares} shares @ ${exec_px:.2f} = ${order_val:.2f} ({c['payout_mult']}x | {c['city_tag']})",
-                                f"{c['question']} | Resp: {str(res)[:65]}",
+                                f"{order_mode} ORDER",
+                                f"BUY {shares} sh @ ${exec_px:.2f} = ${order_val:.2f} | {time_label}",
+                                f"{c['question']} | FreeCash left: ${running_cash_budget:.2f} | Resp: {str(res)[:55]}",
                                 persistent=True,
                             )
-                            add_log("FILLS", f"{order_mode} ORDER #{orders_placed_this_cycle} PLACED: {str(res)[:70]}")
+                            add_log("FILLS", f"{order_mode} ORDER #{orders_placed_this_cycle} ({event_ts}): {str(res)[:70]}")
 
                 if orders_placed_this_cycle > 0:
                     sync_stark_eoa_portfolio()
@@ -1835,7 +1916,7 @@ def stark_eoa_worker():
                 elif STATE["treasury_pusd"] < 0.50:
                     status_reason = f"FreeCash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
                 else:
-                    status_reason = f"Found {len(in_band_list)} setups | Placed {orders_placed_this_cycle} this cycle"
+                    status_reason = f"Found {len(in_band_list)} setups | Placed {orders_placed_this_cycle} (M:{market_orders_this_cycle}/L:{limit_orders_this_cycle}) | FreeCash:${running_cash_budget:.2f}"
 
                 push_activity(
                     "LIVE SCAN",
@@ -1864,7 +1945,7 @@ DASHBOARD_HTML = """
 <head>
   <title>STARK-EOA — Self-Evolving 6-Agent Weather Desk</title>
   <style>
-    * { box-sizing: border-box; }
+- { box-sizing: border-box; }
     html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:10px; flex-wrap:wrap; gap:8px; }
     .badge { background:#064e3b; color:#34d399; padding:4px 9px; border-radius:4px; font-weight:bold; font-size:11px; }
