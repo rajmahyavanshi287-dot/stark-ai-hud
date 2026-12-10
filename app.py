@@ -175,7 +175,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Hum maximum gain ke liye continuous monitoring rakhenge aur high reversal chance par Full exit lenge, saath hi hosting/exit alert bhi active hai."
+            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Conditional sell cache fix, 50% partial profit-book + 50% runner + reversal full exit, full withdrawable equity, aur real-time closed trades sync active hain."
         }
     ],
 }
@@ -189,6 +189,8 @@ sync_lock = threading.RLock()
 last_closed_sync = 0.0
 _last_orders_err = {"msg": "", "ts": 0.0}
 position_peak_price = {}
+position_prev_price = {}
+partial_booked_tokens = set()
 sell_cooldown_until = {}
 _last_host_alert_ts = 0.0
 _shutdown_notified = False
@@ -222,7 +224,7 @@ def push_activity(badge, title, detail, persistent=False):
 
 
 def notify_boss_manual_close_needed(reason_detail, force=False):
-    """Alert Boss via Dashboard, CEO chat, and optional Telegram when hosting stops or auto-close cannot execute."""
+    """Alert Boss via Dashboard and CEO chat when hosting stops or auto-close cannot execute."""
     global _last_host_alert_ts
     now = time.time()
     if not force and (now - _last_host_alert_ts) < 600:
@@ -1055,6 +1057,8 @@ def _sync_impl(force_closed=False):
                 live_px = fetch_live_token_price(asset_id, api_cur_price)
                 cur_price = live_px if live_px > 0 else api_cur_price
 
+                if asset_id in position_peak_price:
+                    position_prev_price[asset_id] = position_peak_price[asset_id]
                 prev_peak = position_peak_price.get(asset_id, cur_price)
                 position_peak_price[asset_id] = max(prev_peak, cur_price)
 
@@ -1062,9 +1066,19 @@ def _sync_impl(force_closed=False):
                 outcome = str(item.get("outcome") or "")
                 if outcome:
                     title = f"{title[:36]} ({outcome})"
-                stake = round(size * avg_price, 2)
-                cur_val = round(size * cur_price, 2)
-                pnl = round((cur_price - avg_price) * size, 2)
+
+                raw_init = item.get("initialValue") or item.get("totalBought") or item.get("total_bought")
+                stake = round(float(raw_init), 2) if raw_init is not None and float(raw_init) > 0 else round(size * avg_price, 2)
+
+                raw_cur_val = item.get("currentValue") or item.get("value")
+                cur_val = round(float(raw_cur_val), 2) if raw_cur_val is not None and float(raw_cur_val) > 0 else round(size * cur_price, 2)
+
+                raw_cash_pnl = item.get("cashPnl") if item.get("cashPnl") is not None else item.get("cash_pnl")
+                if raw_cash_pnl is not None:
+                    pnl = round(float(raw_cash_pnl), 2)
+                else:
+                    pnl = round((cur_price - avg_price) * size, 2)
+
                 positions_val += cur_val
                 live_pnl_sum += pnl
 
@@ -1090,8 +1104,8 @@ def _sync_impl(force_closed=False):
                         "market": title,
                         "shares": round(size, 1),
                         "raw_shares": size,
-                        "entry_price": round(avg_price, 2),
-                        "current_price": round(cur_price, 2),
+                        "entry_price": round(avg_price, 3),
+                        "current_price": round(cur_price, 3),
                         "stake": stake,
                         "value": cur_val,
                         "target": STATE["auto_tp_price"],
@@ -1194,7 +1208,7 @@ def _sync_impl(force_closed=False):
         free_cash = max(0.0, raw_live_cash - positions_val - locked_orders_val)
         total_eq = round(max(raw_live_cash, free_cash + positions_val + locked_orders_val), 2)
     free_cash = round(free_cash, 2)
-    avail_withdraw = free_cash
+    avail_withdraw = round(max(free_cash, total_eq - locked_orders_val), 2)
     in_trades_val = round(positions_val + locked_orders_val, 2)
 
     STATE["treasury_pusd"] = free_cash
@@ -1222,10 +1236,10 @@ def _sync_impl(force_closed=False):
     funder_short = f"{PROXY_WALLET[:8]}.." if PROXY_WALLET else "none"
     STATE["diagnostic_note"] = (
         f"Stark-EOA(funder={funder_short}|mode={POLY_EXECUTION_MODE}|st={active_sig_type}|{hc_tag}|{tgt_tag}|{dl_tag}|{cf_tag}|{edge_tag}) | "
-        f"LivePnL=${live_pnl_sum:+.2f} | FreeCash=${avail_withdraw:.2f} | Locked=${locked_orders_val:.2f} | Balance({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f} | Sync {STATE['last_sync_utc']}"
+        f"LivePnL=${live_pnl_sum:+.2f} | FreeCash=${free_cash:.2f} | AvailW=${avail_withdraw:.2f} | Locked=${locked_orders_val:.2f} | Balance({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f} | Sync {STATE['last_sync_utc']}"
     )
 
-    if not (force_closed or time.time() - last_closed_sync > 60):
+    if not (force_closed or time.time() - last_closed_sync > 12):
         return
     last_closed_sync = time.time()
     try:
@@ -1417,6 +1431,26 @@ def execute_polygon_usdc_withdrawal(to_address, amount_usd, token_choice="USDC.e
         return False, err_msg[:140]
 
 
+def refresh_conditional_allowance_safe(token_id):
+    """Force CLOB conditional token allowance/cache refresh before selling shares."""
+    if clob_direct is None or not token_id:
+        return
+    try:
+        _, _, _, _, BalanceAllowanceParams, AssetType = load_clob_sdk()
+        cond_asset = getattr(AssetType, "CONDITIONAL", "CONDITIONAL")
+        for params in (
+            BalanceAllowanceParams(asset_type=cond_asset, token_id=str(token_id), signature_type=active_sig_type),
+            BalanceAllowanceParams(asset_type=cond_asset, token_id=str(token_id)),
+        ):
+            try:
+                clob_direct.update_balance_allowance(params=params)
+                return
+            except Exception:
+                continue
+    except Exception:
+        pass
+
+
 def get_book_info(token_id):
     r = requests.get(
         f"https://clob.polymarket.com/book?token_id={token_id}",
@@ -1458,6 +1492,9 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
         from py_clob_client.order_builder.constants import BUY, SELL
 
     is_buy = side_str.upper() == "BUY"
+    if not is_buy:
+        refresh_conditional_allowance_safe(asset_id)
+
     use_post_only = order_mode.upper() != "MARKET"
     best_bid, best_ask, tick, min_size, neg_risk = get_book_info(asset_id)
     max_cap = float(STATE.get("max_entry_price", 0.48))
@@ -1472,7 +1509,7 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
         if is_buy and 0.0 < best_ask < 1.0:
             price = min(max(price, best_ask), max_cap)
         elif not is_buy and best_bid > 0.0:
-            price = max(price, best_bid)
+            price = min(price, best_bid) if price > 0 else best_bid
 
     price_decimals = 2 if tick >= 0.01 else 4
     price = round(round(price / tick) * tick, price_decimals)
@@ -1502,8 +1539,8 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
-def evaluate_chief_full_exit_decision(pos):
-    """Continuous monitoring for maximum gain; Full exit only when high reversal risk appears."""
+def evaluate_chief_exit_decision(pos):
+    """50% partial profit-book on strong gain + 50% runner maximization; Full exit on confirmed reversal."""
     tid = pos.get("token_id", "")
     entry_p = float(pos.get("entry_price", 0.0) or 0.0)
     cur_p = float(pos.get("current_price", 0.0) or 0.0)
@@ -1511,33 +1548,48 @@ def evaluate_chief_full_exit_decision(pos):
     mkt_title = str(pos.get("market", ""))
 
     if not tid or entry_p <= 0 or cur_p <= entry_p or raw_sh < 5.0:
-        return False, 0.0, ""
+        return "HOLD", 0.0, ""
 
     gain_pct = round(((cur_p - entry_p) / entry_p) * 100.0, 1)
     peak_p = max(cur_p, float(position_peak_price.get(tid, cur_p) or cur_p))
+    prev_p = float(position_prev_price.get(tid, cur_p) or cur_p)
     drawdown_from_peak = round(peak_p - cur_p, 4)
     peak_drop_pct = round((drawdown_from_peak / max(peak_p, 0.01)) * 100.0, 1)
 
     q_low = mkt_title.lower()
     city_spread = 1.0
+    city_conf = 0.72
     for c_key, info in STATE.get("model_consensus", {}).items():
         if c_key in q_low:
             city_spread = float(info.get("spread", 1.0) or 1.0)
+            city_conf = float(info.get("confidence", 0.72) or 0.72)
             break
 
-    # High reversal risk signals while trade is in profit (no artificial 0.72 ceiling)
-    if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
-        return True, raw_sh, f"High reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (gain +{gain_pct:.0f}%)"
-    if gain_pct >= 35.0 and city_spread >= 2.8:
-        return True, raw_sh, f"Model divergence/reversal risk (spread {city_spread}°C @ ${cur_p:.2f}, gain +{gain_pct:.0f}%)"
-    if cur_p >= 0.92 and gain_pct >= 30.0:
-        return True, raw_sh, f"Near-max payout ceiling ${cur_p:.2f} (gain +{gain_pct:.0f}%)"
+    strong_research_and_momentum = (city_conf >= 0.72 and city_spread <= 2.2 and cur_p >= prev_p)
 
-    return False, 0.0, ""
+    # 1. Book ~50% profit on strong gain so capital is safe and remaining 50% rides for max upside
+    if tid not in partial_booked_tokens and gain_pct >= 65.0:
+        half_sh = float(math.floor(raw_sh * 0.5))
+        if half_sh >= 5.0 and (raw_sh - half_sh) >= 5.0:
+            return "PARTIAL_EXIT", half_sh, f"Partial 50% profit booked (+{gain_pct:.0f}% @ ${cur_p:.2f}); 50% runner active"
+
+    # 2. If research & momentum are strong, keep holding to maximize exposure/gain
+    if strong_research_and_momentum and cur_p < 0.94:
+        return "HOLD", 0.0, ""
+
+    # 3. Full exit when reversal risk is clear or near-max payout ceiling is reached
+    if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
+        return "FULL_EXIT", raw_sh, f"Reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (+{gain_pct:.0f}%)"
+    if gain_pct >= 35.0 and city_spread >= 2.8 and cur_p < prev_p:
+        return "FULL_EXIT", raw_sh, f"Model divergence + pullback (spread {city_spread}°C @ ${cur_p:.2f}, +{gain_pct:.0f}%)"
+    if cur_p >= 0.94 and gain_pct >= 30.0:
+        return "FULL_EXIT", raw_sh, f"Near-max payout ceiling ${cur_p:.2f} (+{gain_pct:.0f}%)"
+
+    return "HOLD", 0.0, ""
 
 
 def agent_autonomous_profit_book():
-    """CHIEF + team continuously monitor open FILLED positions for max gain and execute Full exit on high reversal."""
+    """CHIEF + team monitor open FILLED positions for 50% partial lock, 50% runner gain, and reversal Full exit."""
     filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
     if not filled_positions:
         return 0
@@ -1548,18 +1600,28 @@ def agent_autonomous_profit_book():
         if not tid or sell_cooldown_until.get(tid, 0) > time.time():
             continue
 
-        should_exit, sell_shares, reason = evaluate_chief_full_exit_decision(pos)
-        if not should_exit or sell_shares < 5.0:
+        action, sell_shares, reason = evaluate_chief_exit_decision(pos)
+        if action == "HOLD" or sell_shares < 5.0:
             continue
 
         if clob_direct is None or not STATE.get("live_trading_active"):
             hc_errs = "; ".join(STATE.get("health_check", {}).get("errors", [])) or "LIVE_TRADING=false"
-            notify_boss_manual_close_needed(f"Reversal Full exit signal on '{pos['market'][:28]}' ({reason}) lekin live execution paused ({hc_errs})")
+            notify_boss_manual_close_needed(f"Exit ready on '{pos['market'][:28]}' ({reason}) lekin live execution paused ({hc_errs})")
             continue
 
         cur_p = float(pos.get("current_price", 0.0) or 0.0)
         entry_p = float(pos.get("entry_price", 0.0) or 0.0)
-        sell_px = max(0.02, round(cur_p - 0.01, 2))
+        try:
+            best_bid, _, _, _, _ = get_book_info(tid)
+        except Exception:
+            best_bid = cur_p
+
+        # Avoid dumping into a thin/illiquid bid crash below entry when orderbook has no real bid support
+        if best_bid <= 0.0 or (best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT"):
+            add_log("RISK", f"Thin/low bid (${best_bid:.2f}) on {pos['market'][:24]} — holding instead of illiquid dump.")
+            continue
+
+        sell_px = max(0.02, round(min(cur_p, best_bid if best_bid > 0 else cur_p), 2))
         est_proceeds = round(sell_shares * sell_px, 2)
         est_profit = round((sell_px - entry_p) * sell_shares, 2)
         event_ts = utc_now_str()
@@ -1568,16 +1630,23 @@ def agent_autonomous_profit_book():
             with order_lock:
                 add_log(
                     "CHIEF",
-                    f"FULL EXIT (REVERSAL GUARD): {pos['market'][:28]} | {reason} | Selling {sell_shares:.0f} sh @ ${sell_px:.2f}",
+                    f"EXIT DECISION ({action}): {pos['market'][:28]} | {reason} | Selling {sell_shares:.0f} sh @ ${sell_px:.2f}",
                 )
                 res = send_polymarket_order(tid, "SELL", sell_px, sell_shares, order_mode="MARKET")
 
             sell_cooldown_until[tid] = time.time() + 180
-            position_peak_price.pop(tid, None)
+            if action == "PARTIAL_EXIT":
+                partial_booked_tokens.add(tid)
+            else:
+                position_peak_price.pop(tid, None)
+                position_prev_price.pop(tid, None)
+                partial_booked_tokens.discard(tid)
+
             exits_done += 1
-            add_log("FILLS", f"FULL EXIT ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} profit) | {pos['market'][:28]}")
+            badge = "PARTIAL 50% EXIT" if action == "PARTIAL_EXIT" else "FULL EXIT"
+            add_log("FILLS", f"{badge} ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} profit) | {pos['market'][:28]}")
             push_activity(
-                "FULL EXIT",
+                badge,
                 f"SELL {sell_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
                 f"{reason} | {pos['market']} | Resp: {str(res)[:55]}",
                 persistent=True,
@@ -1585,7 +1654,7 @@ def agent_autonomous_profit_book():
         except Exception as se:
             sell_cooldown_until[tid] = time.time() + 300
             err_txt = str(se)[:240]
-            add_log("RISK", f"Full exit SELL failed on {pos['market'][:24]}: {err_txt}")
+            add_log("RISK", f"Auto exit SELL failed on {pos['market'][:24]}: {err_txt}")
             notify_boss_manual_close_needed(f"Auto SELL error on '{pos['market'][:26]}': {err_txt[:110]}")
 
     if exits_done > 0:
@@ -1675,7 +1744,7 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
-        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes, monitors continuously for max gain without a fixed 0.72 cap, executes Full exit when high reversal risk appears, compounds surplus beyond target, and alerts Boss immediately if hosting or auto-close stops.",
+        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes 50% partial profit-book, rides remaining 50% with strong research/momentum, Full exits on confirmed reversal, compounds surplus beyond target, and alerts Boss immediately if hosting or auto-close stops.",
         "open_ended_compounding": "Milestones ($200, $2000, $5000, and rolling milestones beyond) are stepping stones, never a hard stop or ceiling. Compound surplus when real edge exists; never take random trades or stop scaling just because a milestone is crossed.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
@@ -1711,7 +1780,7 @@ def ask_chief_ceo_brain(user_msg):
         "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
         "Always address Boss politely with 'Aap', 'Aapne', 'Aapka', 'Aapke' in natural Hinglish, and keep wording clean and professional without coarse slang like 'phat gaye'. "
         "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact. "
-        "Keep accountability clear: Boss is owner and answerable; Stark executes entries, monitors continuously for maximum gain without a fixed 0.72 exit cap, does Full exit when high reversal risk appears, alerts Boss if hosting/auto-close stops, and compounds beyond milestones ($200 -> $2000 -> $5000+) without random trades."
+        "Keep accountability clear: Boss is owner and answerable; Stark executes entries, books 50% partial profits and maximizes remaining 50% when research/momentum is strong, Full exits on confirmed reversal, alerts Boss if hosting/auto-close stops, and compounds beyond milestones ($200 -> $2000 -> $5000+) without random trades."
     )
 
     history = []
@@ -1899,7 +1968,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Continuous Reversal Full-Exit + Open-Ended Milestones + Market & Limit Focus + Cash Guard)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Conditional Sell Fix + 50% Partial + 50% Runner + Reversal Full-Exit)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1912,10 +1981,10 @@ def stark_eoa_worker():
     else:
         add_log("CHIEF", f"Startup Health Check passed! Live Trading Active = {STATE['live_trading_active']}")
 
-    sync_stark_eoa_portfolio()
+    sync_stark_eoa_portfolio(force_closed=True)
     push_activity(
         "WALLET SYNC",
-        f"Stark-EOA Connected | Free Cash: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
+        f"Stark-EOA Connected | Avail Withdraw: ${STATE['available_to_withdraw_usd']:.2f} | Equity: ${STATE['total_equity_usd']:.2f}",
         STATE["diagnostic_note"],
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"] if p.get("token_id")}
@@ -1940,7 +2009,7 @@ def stark_eoa_worker():
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
-                # Continuous monitoring for maximum gain; Full exit when high reversal risk appears
+                # 50% partial exit on strong gain, maximize remaining 50%, Full exit on reversal
                 agent_autonomous_profit_book()
 
                 weather_markets = agent_scan_weather_markets()
