@@ -87,6 +87,9 @@ AIRPORT_STATIONS = [
     {"city": "Seoul", "icao": "RKSI", "lat": 37.4602, "lon": 126.4407},
     {"city": "Dallas", "icao": "KDFW", "lat": 32.8998, "lon": -97.0403},
     {"city": "Miami", "icao": "KMIA", "lat": 25.7959, "lon": -80.2870},
+    {"city": "Helsinki", "icao": "EFHK", "lat": 60.3172, "lon": 24.9633},
+    {"city": "Munich", "icao": "EDDM", "lat": 48.3538, "lon": 11.7861},
+    {"city": "Paris", "icao": "LFPG", "lat": 49.0097, "lon": 2.5479},
 ]
 
 STATE = {
@@ -143,7 +146,7 @@ STATE = {
     "min_confidence": 0.68,
     "min_ev": 1.00,
     "min_entry_price": 0.05,
-    "max_entry_price": 0.42,
+    "max_entry_price": 0.48,
     "auto_tp_price": 0.72,
     "max_open_positions": 8,
     "max_orders_per_cycle": 3,
@@ -235,7 +238,7 @@ def fetch_live_token_price(token_id, fallback_price):
         )
         if r_lt.status_code == 200:
             js = r_lt.json()
-            if js.get("price") is not None and float(js.get("price") or 0) > 0:
+            if js.get("price") is not None and float(js["price"] or 0) > 0:
                 return round(float(js["price"]), 4)
     except Exception:
         pass
@@ -849,8 +852,8 @@ def run_loss_post_mortem(trade_rec, loss_key):
     old_cap = STATE["max_entry_price"]
     if STATE["min_confidence"] < 0.82:
         STATE["min_confidence"] = round(STATE["min_confidence"] + 0.02, 2)
-    if STATE["max_entry_price"] > 0.28:
-        STATE["max_entry_price"] = round(max(0.28, STATE["max_entry_price"] - 0.02), 2)
+    if STATE["max_entry_price"] > 0.36:
+        STATE["max_entry_price"] = round(max(0.36, STATE["max_entry_price"] - 0.02), 2)
 
     if trade_rec["entry"] >= 0.25:
         root_cause = "Higher-priced bracket entry faced sharp reversal/settlement miss"
@@ -1381,7 +1384,7 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
     is_buy = side_str.upper() == "BUY"
     use_post_only = order_mode.upper() != "MARKET"
     best_bid, best_ask, tick, min_size, neg_risk = get_book_info(asset_id)
-    max_cap = float(STATE.get("max_entry_price", 0.42))
+    max_cap = float(STATE.get("max_entry_price", 0.48))
 
     price = float(price_float)
     if use_post_only:
@@ -1559,13 +1562,15 @@ def ask_chief_ceo_brain(user_msg):
 
 
 def agent_scan_weather_markets():
-    add_log("SCAN", "Fast-crawling Polymarket Gamma API for multiple 3x-10x+ weather opportunities...")
+    add_log("SCAN", "Fast-crawling Polymarket Gamma API for temperature & weather opportunities...")
     markets = []
     seen_ids = set()
     urls = [
-        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=weather&limit=60",
-        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=temperature&limit=60",
-        "https://gamma-api.polymarket.com/events?active=true&closed=false&tag_slug=weather&limit=40",
+        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=weather&limit=100",
+        "https://gamma-api.polymarket.com/markets?active=true&closed=false&tag_slug=temperature&limit=100",
+        "https://gamma-api.polymarket.com/events?active=true&closed=false&tag_slug=weather&limit=100",
+        "https://gamma-api.polymarket.com/markets?active=true&closed=false&q=highest%20temperature&limit=100",
+        "https://gamma-api.polymarket.com/markets?active=true&closed=false&q=lowest%20temperature&limit=100",
     ]
     for url in urls:
         try:
@@ -1658,14 +1663,32 @@ def evaluate_weather_edge(question, yes_price):
     q_low = question.lower()
     base_conf = 0.72
     matched_city = "Global"
-    for city_key, info in STATE["model_consensus"].items():
-        if city_key in q_low:
+    matched_icao = ""
+    mean_max_c = None
+    info = None
+
+    for st in AIRPORT_STATIONS:
+        c_key = st["city"].lower()
+        if c_key in q_low and c_key in STATE["model_consensus"]:
+            info = STATE["model_consensus"][c_key]
             base_conf = info["confidence"]
-            matched_city = city_key.title()
+            matched_city = st["city"]
+            matched_icao = st["icao"]
+            mean_max_c = info.get("mean_max_c")
             break
+
+    metar_boost = 0.0
+    if matched_icao and mean_max_c is not None and info is not None and matched_icao in STATE.get("metar_snapshot", {}):
+        try:
+            obs_val = float(str(STATE["metar_snapshot"][matched_icao]).replace("°C", "").strip())
+            if abs(float(mean_max_c) - obs_val) <= 8.0 and float(info.get("spread", 99.0)) <= 2.5:
+                metar_boost = 0.02
+        except Exception:
+            pass
+
     payout_mult = 1.0 / max(yes_price, 0.01)
     boost = 0.03 if payout_mult >= 6.0 else 0.0
-    adj_conf = min(0.95, round(base_conf + boost, 2))
+    adj_conf = min(0.95, round(base_conf + boost + metar_boost, 2))
     ev = round((adj_conf / max(yes_price, 0.01)) - 1.0, 2)
     return matched_city, adj_conf, ev
 
@@ -1708,7 +1731,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Balanced Limit/Market + Confidence Sizing + Cash Guard)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Market & Limit Focus + Confidence Sizing + Cash Guard)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1837,9 +1860,9 @@ def stark_eoa_worker():
                             if not approved:
                                 continue
 
-                            # Balance MARKET execution (fast fill) and LIMIT orders (maker liquidity / rewards)
-                            qualifies_market = (c["score"] >= round(min_score_req + 0.22, 2) and c["ai_conf"] >= 0.74)
-                            if qualifies_market and market_orders_this_cycle < 2 and not (orders_placed_this_cycle == 2 and limit_orders_this_cycle == 0):
+                            # Prioritize MARKET execution on qualifying setups while keeping LIMIT option for maker liquidity
+                            qualifies_market = (c["score"] >= round(min_score_req + 0.10, 2) and c["ai_conf"] >= 0.70)
+                            if qualifies_market and market_orders_this_cycle < 3:
                                 order_mode = "MARKET"
                             else:
                                 order_mode = "LIMIT"
