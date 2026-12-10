@@ -21,7 +21,7 @@ PROXY_WALLET = POLY_FUNDER_ADDRESS
 POLY_PRIVATE_KEY = os.getenv("POLY_PRIVATE_KEY", "").strip()
 GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING_ENV = os.getenv("LIVE_TRADING", "false").lower() == "true"
-VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_DEPOSIT_USD", "46.60"))
+VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_ACCOUNT_DEPOSIT_USD", "46.60"))
 POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
 
 BROWSER_HEADERS = {
@@ -1457,9 +1457,13 @@ def ask_chief_ceo_brain(user_msg):
             action_notes.append(f"max_exposure_pct updated to {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
             add_log("CHIEF", f"Live rule update: max_exposure_pct = {STATE['opportunity_guard']['max_exposure_pct']:.1f}%")
 
-    tgt_match = re.search(r"target\s*(?:floor|goal)?\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)", cmd)
+    tgt_match = re.search(
+        r"(?:target\s*(?:floor|goal)?\s*[:=]?\s*\$?\s*(\d+(?:\.\d+)?)|(?:\$\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:usd|dollars?)?)\s*(?:ka\s+)?target)",
+        cmd,
+    )
     if tgt_match:
-        new_t = float(tgt_match.group(1))
+        raw_t = next((g for g in tgt_match.groups() if g is not None), None)
+        new_t = float(raw_t) if raw_t else 0.0
         if new_t >= 5.0:
             STATE["target_floor"] = new_t
             STATE["vault_locked"] = False
@@ -1533,9 +1537,11 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the conversational AI desk lead for Stark-EOA. Talk like a real, sharp, direct human colleague/CEO to your Owner (Boss) in natural Hinglish—never repeat a rigid status template or robotic checklist unless asked. "
-        "When Boss gives a target or deadline and rules are auto-adapted, clearly tell Boss what rules were set to reach the goal before the deadline while keeping risk guards intact. "
-        "Keep accountability crystal clear: Boss is the owner and answerable; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades."
+        "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
+        "Always address Boss with polite, respectful Hinglish ('Aap', 'Aapne', 'Aapka', 'Aapke')—NEVER use 'tu', 'tum', 'tune', 'teri', or 'tera'. "
+        "Keep language clean, composed, and professional—NEVER use coarse or street slang like 'phat gaye' (say 'phas gaye', 'loss hua', or 'reversal/stop hit hua' instead). "
+        "Only claim a target, deadline, or rule was updated if it appears in 'actions_executed_just_now' or matches LIVE_TELEMETRY; otherwise state the exact current telemetry honestly. "
+        "Keep accountability crystal clear: Boss is the owner and decision-maker; Stark executes, flags real blockers (like locked cash or missing edge), and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without taking random trades."
     )
 
     history = []
@@ -1945,7 +1951,7 @@ DASHBOARD_HTML = """
 <head>
   <title>STARK-EOA — Self-Evolving 6-Agent Weather Desk</title>
   <style>
-- { box-sizing: border-box; }
+* { box-sizing: border-box; }
     html, body { max-width: 100%; overflow-x: hidden; background:#030712; color:#e2e8f0; font-family:'Courier New', monospace; margin:0; padding:12px; }
     .topbar { display:flex; justify-content:space-between; align-items:center; border-bottom:1px solid #1e293b; padding-bottom:10px; flex-wrap:wrap; gap:8px; }
     .badge { background:#064e3b; color:#34d399; padding:4px 9px; border-radius:4px; font-weight:bold; font-size:11px; }
