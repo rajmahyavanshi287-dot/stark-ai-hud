@@ -1366,8 +1366,19 @@ def get_book_info(token_id):
     best_ask = min((float(a["price"]) for a in asks), default=1.0)
     tick = float(js.get("tick_size") or 0.01)
     min_size = float(js.get("min_order_size") or 5)
-    neg_risk = bool(js.get("neg_risk", False))
-    return best_bid, best_ask, tick, min_size, neg_risk
+    neg_risk = js.get("neg_risk")
+    if neg_risk is None:
+        try:
+            mr = requests.get(
+                f"https://clob.polymarket.com/neg-risk?token_id={token_id}",
+                headers=BROWSER_HEADERS,
+                timeout=3,
+            )
+            if mr.status_code == 200:
+                neg_risk = bool(mr.json().get("neg_risk", False))
+        except Exception:
+            neg_risk = False
+    return best_bid, best_ask, tick, min_size, bool(neg_risk)
 
 
 def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mode="LIMIT"):
@@ -1398,11 +1409,12 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
         elif not is_buy and best_bid > 0.0:
             price = max(price, best_bid)
 
-    price = round(round(price / tick) * tick, 4)
+    price_decimals = 2 if tick >= 0.01 else 4
+    price = round(round(price / tick) * tick, price_decimals)
     if price < tick or price > 1 - tick:
         raise ValueError(f"No valid order price (mode={order_mode}, bid={best_bid}, ask={best_ask}, tick={tick})")
 
-    size = float(max(min_size, int(round(float(size_float)))))
+    size = float(max(int(math.ceil(min_size)), int(round(float(size_float)))))
 
     order_args = OrderArgs(
         price=price,
