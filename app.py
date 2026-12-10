@@ -3,6 +3,8 @@ import re
 import json
 import time
 import math
+import signal
+import atexit
 import inspect
 import threading
 from datetime import datetime, timezone, timedelta
@@ -23,6 +25,8 @@ GEMINI_API_KEY = os.getenv("GEMINI_API_KEY", "").strip()
 LIVE_TRADING_ENV = os.getenv("LIVE_TRADING", "false").lower() == "true"
 VERIFIED_ACCOUNT_DEPOSIT_USD = float(os.getenv("VERIFIED_ACCOUNT_DEPOSIT_USD", "46.60"))
 POLY_EXECUTION_MODE = os.getenv("POLY_EXECUTION_MODE", "deposit_wallet").strip().lower()
+TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
+TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 BROWSER_HEADERS = {
     "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/537.36",
@@ -171,7 +175,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Koi fixed ceiling nahi hai—$200, $2,000, $5,000 aur uske aage bhi real edge milte hi compound karte rahenge."
+            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Hum maximum gain ke liye continuous monitoring rakhenge aur high reversal chance par Full exit lenge, saath hi hosting/exit alert bhi active hai."
         }
     ],
 }
@@ -184,6 +188,10 @@ order_lock = threading.Lock()
 sync_lock = threading.RLock()
 last_closed_sync = 0.0
 _last_orders_err = {"msg": "", "ts": 0.0}
+position_peak_price = {}
+sell_cooldown_until = {}
+_last_host_alert_ts = 0.0
+_shutdown_notified = False
 
 
 def utc_now_str():
@@ -211,6 +219,59 @@ def push_activity(badge, title, detail, persistent=False):
         else:
             STATE["live_activity_feed"].insert(0, item)
             STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
+
+
+def notify_boss_manual_close_needed(reason_detail, force=False):
+    """Alert Boss via Dashboard, CEO chat, and optional Telegram when hosting stops or auto-close cannot execute."""
+    global _last_host_alert_ts
+    now = time.time()
+    if not force and (now - _last_host_alert_ts) < 600:
+        return
+    _last_host_alert_ts = now
+
+    open_filled = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
+    pos_summary = (
+        ", ".join(f"{p['market'][:26]} ({p['shares']} sh @ ${p['current_price']:.2f}, PnL ${p['unrealized_pnl']:+.2f})" for p in open_filled[:4])
+        if open_filled
+        else "Currently no filled open positions"
+    )
+    alert_text = (
+        f"Sir, main abhi automatic trade close nahi kar paa raha hoon ({reason_detail}). "
+        f"Can you please check/close open trades on Polymarket so Aapka profit safe rahe? | Open: {pos_summary}"
+    )
+
+    add_log("CHIEF", f"BOSS ALERT: {alert_text[:180]}")
+    push_activity("HOSTING / EXIT ALERT", "Sir, Automatic Close Unavailable — Manual Review Needed", alert_text, persistent=True)
+    STATE["ceo_chat"].append({"role": "ceo", "text": alert_text})
+
+    if TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID:
+        try:
+            requests.post(
+                f"https://api.telegram.org/bot{TELEGRAM_BOT_TOKEN}/sendMessage",
+                json={"chat_id": TELEGRAM_CHAT_ID, "text": f"🚨 STARK-EOA CEO ALERT:\n{alert_text}"},
+                timeout=4,
+            )
+        except Exception:
+            pass
+
+
+def _handle_container_shutdown(signum=None, frame=None):
+    global _shutdown_notified
+    if _shutdown_notified:
+        return
+    _shutdown_notified = True
+    notify_boss_manual_close_needed(
+        "Cloud hosting instance stop/restart ho rahi hai (subscription/credit check karein)",
+        force=True,
+    )
+
+
+try:
+    signal.signal(signal.SIGTERM, _handle_container_shutdown)
+    signal.signal(signal.SIGINT, _handle_container_shutdown)
+except Exception:
+    pass
+atexit.register(_handle_container_shutdown)
 
 
 def fetch_live_token_price(token_id, fallback_price):
@@ -994,6 +1055,9 @@ def _sync_impl(force_closed=False):
                 live_px = fetch_live_token_price(asset_id, api_cur_price)
                 cur_price = live_px if live_px > 0 else api_cur_price
 
+                prev_peak = position_peak_price.get(asset_id, cur_price)
+                position_peak_price[asset_id] = max(prev_peak, cur_price)
+
                 title = str(item.get("title") or item.get("question") or item.get("market_slug") or "Active Position")[:46]
                 outcome = str(item.get("outcome") or "")
                 if outcome:
@@ -1025,6 +1089,7 @@ def _sync_impl(force_closed=False):
                         "status_tag": "FILLED",
                         "market": title,
                         "shares": round(size, 1),
+                        "raw_shares": size,
                         "entry_price": round(avg_price, 2),
                         "current_price": round(cur_price, 2),
                         "stake": stake,
@@ -1437,6 +1502,97 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
     return clob_direct.post_order(signed, OrderType.GTC)
 
 
+def evaluate_chief_full_exit_decision(pos):
+    """Continuous monitoring for maximum gain; Full exit only when high reversal risk appears."""
+    tid = pos.get("token_id", "")
+    entry_p = float(pos.get("entry_price", 0.0) or 0.0)
+    cur_p = float(pos.get("current_price", 0.0) or 0.0)
+    raw_sh = float(pos.get("raw_shares") or pos.get("shares") or 0.0)
+    mkt_title = str(pos.get("market", ""))
+
+    if not tid or entry_p <= 0 or cur_p <= entry_p or raw_sh < 5.0:
+        return False, 0.0, ""
+
+    gain_pct = round(((cur_p - entry_p) / entry_p) * 100.0, 1)
+    peak_p = max(cur_p, float(position_peak_price.get(tid, cur_p) or cur_p))
+    drawdown_from_peak = round(peak_p - cur_p, 4)
+    peak_drop_pct = round((drawdown_from_peak / max(peak_p, 0.01)) * 100.0, 1)
+
+    q_low = mkt_title.lower()
+    city_spread = 1.0
+    for c_key, info in STATE.get("model_consensus", {}).items():
+        if c_key in q_low:
+            city_spread = float(info.get("spread", 1.0) or 1.0)
+            break
+
+    # High reversal risk signals while trade is in profit (no artificial 0.72 ceiling)
+    if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
+        return True, raw_sh, f"High reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (gain +{gain_pct:.0f}%)"
+    if gain_pct >= 35.0 and city_spread >= 2.8:
+        return True, raw_sh, f"Model divergence/reversal risk (spread {city_spread}°C @ ${cur_p:.2f}, gain +{gain_pct:.0f}%)"
+    if cur_p >= 0.92 and gain_pct >= 30.0:
+        return True, raw_sh, f"Near-max payout ceiling ${cur_p:.2f} (gain +{gain_pct:.0f}%)"
+
+    return False, 0.0, ""
+
+
+def agent_autonomous_profit_book():
+    """CHIEF + team continuously monitor open FILLED positions for max gain and execute Full exit on high reversal."""
+    filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
+    if not filled_positions:
+        return 0
+
+    exits_done = 0
+    for pos in filled_positions:
+        tid = pos.get("token_id", "")
+        if not tid or sell_cooldown_until.get(tid, 0) > time.time():
+            continue
+
+        should_exit, sell_shares, reason = evaluate_chief_full_exit_decision(pos)
+        if not should_exit or sell_shares < 5.0:
+            continue
+
+        if clob_direct is None or not STATE.get("live_trading_active"):
+            hc_errs = "; ".join(STATE.get("health_check", {}).get("errors", [])) or "LIVE_TRADING=false"
+            notify_boss_manual_close_needed(f"Reversal Full exit signal on '{pos['market'][:28]}' ({reason}) lekin live execution paused ({hc_errs})")
+            continue
+
+        cur_p = float(pos.get("current_price", 0.0) or 0.0)
+        entry_p = float(pos.get("entry_price", 0.0) or 0.0)
+        sell_px = max(0.02, round(cur_p - 0.01, 2))
+        est_proceeds = round(sell_shares * sell_px, 2)
+        est_profit = round((sell_px - entry_p) * sell_shares, 2)
+        event_ts = utc_now_str()
+
+        try:
+            with order_lock:
+                add_log(
+                    "CHIEF",
+                    f"FULL EXIT (REVERSAL GUARD): {pos['market'][:28]} | {reason} | Selling {sell_shares:.0f} sh @ ${sell_px:.2f}",
+                )
+                res = send_polymarket_order(tid, "SELL", sell_px, sell_shares, order_mode="MARKET")
+
+            sell_cooldown_until[tid] = time.time() + 180
+            position_peak_price.pop(tid, None)
+            exits_done += 1
+            add_log("FILLS", f"FULL EXIT ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} profit) | {pos['market'][:28]}")
+            push_activity(
+                "FULL EXIT",
+                f"SELL {sell_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
+                f"{reason} | {pos['market']} | Resp: {str(res)[:55]}",
+                persistent=True,
+            )
+        except Exception as se:
+            sell_cooldown_until[tid] = time.time() + 300
+            err_txt = str(se)[:240]
+            add_log("RISK", f"Full exit SELL failed on {pos['market'][:24]}: {err_txt}")
+            notify_boss_manual_close_needed(f"Auto SELL error on '{pos['market'][:26]}': {err_txt[:110]}")
+
+    if exits_done > 0:
+        sync_stark_eoa_portfolio(force_closed=True)
+    return exits_done
+
+
 def ask_chief_ceo_brain(user_msg):
     cmd = user_msg.lower()
     action_notes = []
@@ -1519,7 +1675,7 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
-        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes, monitors, compounds surplus beyond target, and gives honest ground truth.",
+        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes, monitors continuously for max gain without a fixed 0.72 cap, executes Full exit when high reversal risk appears, compounds surplus beyond target, and alerts Boss immediately if hosting or auto-close stops.",
         "open_ended_compounding": "Milestones ($200, $2000, $5000, and rolling milestones beyond) are stepping stones, never a hard stop or ceiling. Compound surplus when real edge exists; never take random trades or stop scaling just because a milestone is crossed.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
@@ -1555,7 +1711,7 @@ def ask_chief_ceo_brain(user_msg):
         "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
         "Always address Boss politely with 'Aap', 'Aapne', 'Aapka', 'Aapke' in natural Hinglish, and keep wording clean and professional without coarse slang like 'phat gaye'. "
         "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact. "
-        "Keep accountability clear: Boss is owner and answerable; Stark executes, flags blockers honestly, and compounds beyond milestones ($200 -> $2000 -> $5000+ and rolling targets beyond) without random trades."
+        "Keep accountability clear: Boss is owner and answerable; Stark executes entries, monitors continuously for maximum gain without a fixed 0.72 exit cap, does Full exit when high reversal risk appears, alerts Boss if hosting/auto-close stops, and compounds beyond milestones ($200 -> $2000 -> $5000+) without random trades."
     )
 
     history = []
@@ -1743,7 +1899,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Open-Ended Milestones + Market & Limit Focus + Confidence Sizing + Cash Guard)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Continuous Reversal Full-Exit + Open-Ended Milestones + Market & Limit Focus + Cash Guard)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1752,6 +1908,7 @@ def stark_eoa_worker():
         warn_msg = " | ".join(health["errors"])
         add_log("RISK", f"Startup Health Check paused live orders: {warn_msg}")
         push_activity("HEALTH CHECK", "Live Trading Gated by Health Check", warn_msg)
+        notify_boss_manual_close_needed(f"Startup Health Check failed: {warn_msg}")
     else:
         add_log("CHIEF", f"Startup Health Check passed! Live Trading Active = {STATE['live_trading_active']}")
 
@@ -1782,6 +1939,9 @@ def stark_eoa_worker():
                 if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
+
+                # Continuous monitoring for maximum gain; Full exit when high reversal risk appears
+                agent_autonomous_profit_book()
 
                 weather_markets = agent_scan_weather_markets()
                 candidates = []
@@ -1872,7 +2032,6 @@ def stark_eoa_worker():
                             if not approved:
                                 continue
 
-                            # Prioritize MARKET execution on qualifying setups while keeping LIMIT option for maker liquidity
                             qualifies_market = (c["score"] >= round(min_score_req + 0.10, 2) and c["ai_conf"] >= 0.70)
                             if qualifies_market and market_orders_this_cycle < 3:
                                 order_mode = "MARKET"
