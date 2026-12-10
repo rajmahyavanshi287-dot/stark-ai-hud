@@ -96,6 +96,21 @@ AIRPORT_STATIONS = [
     {"city": "Paris", "icao": "LFPG", "lat": 49.0097, "lon": 2.5479},
 ]
 
+CITY_ALIASES = {
+    "london": ("london",),
+    "new york": ("new york", "nyc"),
+    "chicago": ("chicago",),
+    "tokyo": ("tokyo",),
+    "seoul": ("seoul",),
+    "dallas": ("dallas",),
+    "miami": ("miami",),
+    "helsinki": ("helsinki",),
+    "munich": ("munich",),
+    "paris": ("paris",),
+    "seattle": ("seattle",),
+    "philadelphia": ("philadelphia",),
+}
+
 STATE = {
     "status": "ACTIVE",
     "active_agent": "CHIEF",
@@ -119,6 +134,7 @@ STATE = {
         "min_day_opportunities": 1,
         "min_edge_score": 1.15,
         "max_exposure_pct": 65.0,
+        "max_same_city_positions": 1,
         "last_decision": "INITIALIZING",
     },
     "usdc_e_bal": 0.00,
@@ -152,8 +168,8 @@ STATE = {
     "min_entry_price": 0.05,
     "max_entry_price": 0.48,
     "auto_tp_price": 0.72,
-    "max_open_positions": 8,
-    "max_orders_per_cycle": 3,
+    "max_open_positions": 5,
+    "max_orders_per_cycle": 2,
     "cycle_sleep_sec": 10,
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
@@ -175,7 +191,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Conditional sell cache fix, 50% partial profit-book + 50% runner + reversal full exit, full withdrawable equity, aur real-time closed trades sync active hain."
+            "text": "Hey Boss, poori execution aur profit-booking zimmedari Stark AI desk ke paas hai. Same-city overlap guard, high-price stake cap, 50% partial lock + 50% runner + reversal full exit, aur real-time sync active hain."
         }
     ],
 }
@@ -221,6 +237,24 @@ def push_activity(badge, title, detail, persistent=False):
         else:
             STATE["live_activity_feed"].insert(0, item)
             STATE["live_activity_feed"] = STATE["live_activity_feed"][:25]
+
+
+def extract_city_key(text):
+    low = (text or "").lower()
+    for canonical, aliases in CITY_ALIASES.items():
+        if any(a in low for a in aliases):
+            return canonical
+    return ""
+
+
+def count_city_exposure(city_key):
+    if not city_key:
+        return 0
+    cnt = 0
+    for p in STATE.get("active_positions", []):
+        if extract_city_key(p.get("market", "")) == city_key:
+            cnt += 1
+    return cnt
 
 
 def notify_boss_manual_close_needed(reason_detail, force=False):
@@ -1616,7 +1650,6 @@ def agent_autonomous_profit_book():
         except Exception:
             best_bid = cur_p
 
-        # Avoid dumping into a thin/illiquid bid crash below entry when orderbook has no real bid support
         if best_bid <= 0.0 or (best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT"):
             add_log("RISK", f"Thin/low bid (${best_bid:.2f}) on {pos['market'][:24]} — holding instead of illiquid dump.")
             continue
@@ -1744,12 +1777,12 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
-        "accountability_rule": "Owner (Boss) is answerable for capital & risk decisions; Stark (CHIEF + 6 agents) executes 50% partial profit-book, rides remaining 50% with strong research/momentum, Full exits on confirmed reversal, compounds surplus beyond target, and alerts Boss immediately if hosting or auto-close stops.",
+        "accountability_rule": "Stark AI desk (CHIEF + 6 agents) owns autonomous execution, 50% partial profit-book, 50% runner maximization, reversal full-exit, same-city overlap guard, high-price stake cap, and compounding beyond milestones ($200 -> $2000 -> $5000+) without burdening Boss with manual trade management.",
         "open_ended_compounding": "Milestones ($200, $2000, $5000, and rolling milestones beyond) are stepping stones, never a hard stop or ceiling. Compound surplus when real edge exists; never take random trades or stop scaling just because a milestone is crossed.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
-        "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"]},
+        "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"], "max_same_city_positions": STATE["opportunity_guard"].get("max_same_city_positions", 1)},
         "capital_flow": STATE["capital_flow"],
         "opportunity_guard": STATE["opportunity_guard"],
         "available_to_withdraw_usd": STATE["available_to_withdraw_usd"],
@@ -1779,8 +1812,8 @@ def ask_chief_ceo_brain(user_msg):
     system_prompt = (
         "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
         "Always address Boss politely with 'Aap', 'Aapne', 'Aapka', 'Aapke' in natural Hinglish, and keep wording clean and professional without coarse slang like 'phat gaye'. "
-        "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact. "
-        "Keep accountability clear: Boss is owner and answerable; Stark executes entries, books 50% partial profits and maximizes remaining 50% when research/momentum is strong, Full exits on confirmed reversal, alerts Boss if hosting/auto-close stops, and compounds beyond milestones ($200 -> $2000 -> $5000+) without random trades."
+        "Reassure Boss that Stark AI takes full responsibility for autonomous execution, partial/full profit-booking, same-city overlap protection, and risk controls. "
+        "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact."
     )
 
     history = []
@@ -1899,7 +1932,7 @@ def agent_update_models_and_metar():
 def evaluate_weather_edge(question, yes_price):
     q_low = question.lower()
     base_conf = 0.72
-    matched_city = "Global"
+    matched_city = extract_city_key(question).title() or "Global"
     matched_icao = ""
     mean_max_c = None
     info = None
@@ -1938,7 +1971,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
     if ev < STATE["min_ev"]:
         return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
 
-    add_log("SIZE", "Confidence-scaled sizing with real-time cash & open-ended compounding...")
+    add_log("SIZE", "Confidence-scaled sizing with high-price cap & open-ended compounding...")
     bal = float(STATE["treasury_pusd"] if available_cash_override is None else available_cash_override)
     tgt = STATE["target_floor"]
     update_target_archive_status(STATE.get("total_equity_usd", bal))
@@ -1948,27 +1981,29 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
         return False, 0.0, f"Exposure {cf.get('exposure_pct')}% >= cap {cf.get('max_exposure_pct')}%"
 
     min_order_cost = round(5.0 * yes_price, 2)
-    conf_scale = max(0.75, min(1.35, float(ai_conf) / 0.72))
+    conf_scale = max(0.75, min(1.30, float(ai_conf) / 0.72))
+    # Cap higher-priced entries (> $0.30) to prevent outsized dollar drawdowns
+    high_price_cap = 3.50 if yes_price >= 0.30 else 7.50
 
     if STATE["vault_locked"]:
         surplus = round(max(0.0, STATE.get("total_equity_usd", bal) - tgt), 2)
         if surplus < 0.50:
             return False, 0.0, "Target archived; waiting for >= $0.50 surplus to compound"
-        dynamic_cap = max(18.0, round(bal * 0.25, 2))
-        stake = min(round(bal * 0.45, 2), round(max(min_order_cost, surplus * 0.25 * conf_scale), 2), dynamic_cap)
+        dynamic_cap = max(12.0, round(bal * 0.22, 2))
+        stake = min(round(bal * 0.35, 2), round(max(min_order_cost, surplus * 0.20 * conf_scale), 2), dynamic_cap, high_price_cap)
     else:
-        base_pct = (0.14 if payout_mult >= 7.0 else 0.20) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.14
+        base_pct = (0.12 if payout_mult >= 7.0 else 0.16) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
         stake = max(min_order_cost, round(bal * base_pct * conf_scale, 2))
-        stake = min(stake, round(bal * 0.45, 2), 9.0)
+        stake = min(stake, round(bal * 0.35, 2), high_price_cap)
 
     if bal < min_order_cost or stake < min_order_cost:
         return False, 0.0, f"FreeCash ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
-    return True, stake, f"Approved(conf_scale={conf_scale:.2f}x)"
+    return True, stake, f"Approved(conf_scale={conf_scale:.2f}x,cap=${high_price_cap:.2f})"
 
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Conditional Sell Fix + 50% Partial + 50% Runner + Reversal Full-Exit)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Full Stark AI Responsibility + Same-City Guard + High-Price Cap + 50/50 Profit Book)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -1989,6 +2024,7 @@ def stark_eoa_worker():
     )
     bought_tokens = {p["token_id"] for p in STATE["active_positions"] if p.get("token_id")}
     seen_markets = {str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market")}
+    seen_cities = {extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", ""))}
     last_weather_sync = 0
     last_health_sync = time.time()
     failed_until = {}
@@ -2004,12 +2040,13 @@ def stark_eoa_worker():
                 sync_stark_eoa_portfolio()
                 bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
                 seen_markets.update(str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market"))
+                seen_cities.update(extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", "")))
 
                 if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
-                # 50% partial exit on strong gain, maximize remaining 50%, Full exit on reversal
+                # Stark AI autonomous 50% partial profit-book, 50% runner, and reversal full exit
                 agent_autonomous_profit_book()
 
                 weather_markets = agent_scan_weather_markets()
@@ -2018,11 +2055,15 @@ def stark_eoa_worker():
                 market_orders_this_cycle = 0
                 limit_orders_this_cycle = 0
                 running_cash_budget = float(STATE["treasury_pusd"])
+                max_city_pos = int(STATE["opportunity_guard"].get("max_same_city_positions", 1) or 1)
 
                 for m in weather_markets:
                     question = m.get("question", "")
                     q_key = question.lower()[:38]
                     if q_key and any(b in q_key for b in STATE["blocked_markets"]):
+                        continue
+                    c_key = extract_city_key(question)
+                    if c_key and (c_key in seen_cities or count_city_exposure(c_key) >= max_city_pos):
                         continue
                     raw_tokens = m.get("clobTokenIds", "[]")
                     raw_prices = m.get("outcomePrices", "[]")
@@ -2044,6 +2085,7 @@ def stark_eoa_worker():
                                 "yes_price": yes_price,
                                 "payout_mult": payout_mult,
                                 "city_tag": city_tag,
+                                "city_key": c_key,
                                 "ai_conf": ai_conf,
                                 "ev": ev,
                                 "question": question,
@@ -2089,6 +2131,8 @@ def stark_eoa_worker():
                             continue
                         if c["token_yes"] in bought_tokens or (c["q_key"] and c["q_key"] in seen_markets):
                             continue
+                        if c["city_key"] and (c["city_key"] in seen_cities or count_city_exposure(c["city_key"]) >= max_city_pos):
+                            continue
                         if (
                             clob_direct is not None
                             and STATE["live_trading_active"]
@@ -2102,7 +2146,7 @@ def stark_eoa_worker():
                                 continue
 
                             qualifies_market = (c["score"] >= round(min_score_req + 0.10, 2) and c["ai_conf"] >= 0.70)
-                            if qualifies_market and market_orders_this_cycle < 3:
+                            if qualifies_market and market_orders_this_cycle < 2:
                                 order_mode = "MARKET"
                             else:
                                 order_mode = "LIMIT"
@@ -2135,6 +2179,8 @@ def stark_eoa_worker():
                             bought_tokens.add(c["token_yes"])
                             if c["q_key"]:
                                 seen_markets.add(c["q_key"])
+                            if c["city_key"]:
+                                seen_cities.add(c["city_key"])
                             orders_placed_this_cycle += 1
                             if order_mode == "MARKET":
                                 market_orders_this_cycle += 1
