@@ -114,7 +114,7 @@ CITY_ALIASES = {
 STATE = {
     "status": "ACTIVE",
     "active_agent": "CHIEF",
-    "ceo_mode": "SPRINT_COMPOUND",
+    "ceo_mode": "RECOVERY_PRESERVE",
     "live_trading_active": False,
     "treasury_pusd": 0.00,
     "available_to_withdraw_usd": 0.00,
@@ -160,10 +160,10 @@ STATE = {
         "days_left": None,
         "req_per_day_usd": None,
         "req_per_hour_usd": None,
-        "urgency": "ALWAYS_ON_24_7",
-        "recommended_mode": "SPRINT_COMPOUND",
+        "urgency": "RECOVERY_PRESERVE",
+        "recommended_mode": "RECOVERY_PRESERVE",
     },
-    "min_confidence": 0.68,
+    "min_confidence": 0.70,
     "min_ev": 1.00,
     "min_entry_price": 0.05,
     "max_entry_price": 0.48,
@@ -182,6 +182,7 @@ STATE = {
     "session_orders": [],
     "metar_snapshot": {},
     "model_consensus": {},
+    "news_signals": {},
     "active_positions": [],
     "closed_trades": [],
     "reviewed_loss_keys": [],
@@ -192,7 +193,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark-EOA desk low-lag real-time mode mein active hai. Penny-bid ($0.01) exits block kiye gaye hain aur humara focus target recovery, compounding, aur goal achievement par hai."
+            "text": "Boss, Stark-EOA desk fee-aware exits, stronger model+METAR+news research, dynamic confidence/TP, aur capital-recovery compounding ke saath active hai."
         }
     ],
 }
@@ -215,6 +216,35 @@ _shutdown_notified = False
 
 def utc_now_str():
     return datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S UTC")
+
+
+def calculate_dynamic_tp(entry_price, confidence=0.72, movement_boost=False):
+    """Trade-specific dynamic target price scaled by entry, conviction, and upward movement."""
+    ep = float(entry_price or 0.0)
+    if ep <= 0.0:
+        return round(float(STATE.get("auto_tp_price", 0.72) or 0.72), 2)
+    mult = 1.75 + (0.20 if float(confidence or 0.72) >= 0.78 else 0.0) + (0.15 if movement_boost else 0.0)
+    add_step = 0.14 if movement_boost else 0.11
+    dyn = max(ep * mult, ep + add_step)
+    return round(min(0.85, max(0.08, dyn)), 2)
+
+
+def is_in_drawdown_recovery(eq=None):
+    """True when equity is more than 15% below verified deposit baseline."""
+    if VERIFIED_ACCOUNT_DEPOSIT_USD <= 0:
+        return False
+    cur_eq = float(STATE.get("total_equity_usd", 0.0) if eq is None else eq)
+    if cur_eq <= 0:
+        return False
+    return cur_eq < (VERIFIED_ACCOUNT_DEPOSIT_USD * 0.85)
+
+
+def has_offsetting_winners():
+    """True when active positions include positive unrealized gains helping offset temporary losses."""
+    for p in STATE.get("active_positions", []):
+        if p.get("status_tag") == "FILLED" and float(p.get("unrealized_pnl", 0.0) or 0.0) > 0.25:
+            return True
+    return False
 
 
 def add_log(agent, msg):
@@ -274,7 +304,7 @@ def notify_boss_manual_close_needed(reason_detail, force=False):
     )
     alert_text = (
         f"Sir, main abhi automatic trade close nahi kar paa raha hoon ({reason_detail}). "
-        f"Can you please check/close open trades on Polymarket so Aapka profit safe rahe? | Open: {pos_summary}"
+        f"Can you please check/close open trades on Polymarket so Aapka capital safe rahe? | Open: {pos_summary}"
     )
 
     add_log("CHIEF", f"BOSS ALERT: {alert_text[:180]}")
@@ -397,6 +427,7 @@ def compute_deadline_plan():
     now = datetime.now(timezone.utc)
     tgt = float(STATE.get("target_floor", 200.00) or 200.00)
     eq = float(STATE.get("total_equity_usd", 0.0) or 0.0)
+    drawdown_mode = is_in_drawdown_recovery(eq)
     active_m, next_m, achieved = compute_compounding_milestone(eq)
 
     goal_ref = active_m if eq < tgt else next_m
@@ -407,6 +438,7 @@ def compute_deadline_plan():
 
     dl_str = STATE.get("deadline_utc", "")
     if not dl_str:
+        rec_mode = "RECOVERY_PRESERVE" if drawdown_mode else ("AGGRESSIVE_SPRINT" if eq >= tgt else "SPRINT_COMPOUND")
         plan = {
             "has_deadline": False,
             "gap_usd": gap,
@@ -417,8 +449,8 @@ def compute_deadline_plan():
             "days_left": None,
             "req_per_day_usd": None,
             "req_per_hour_usd": None,
-            "urgency": "COMPOUND_BEYOND_TARGET" if eq >= tgt else "ALWAYS_ON_24_7",
-            "recommended_mode": "AGGRESSIVE_SPRINT" if eq >= tgt else STATE.get("ceo_mode", "SPRINT_COMPOUND"),
+            "urgency": "RECOVERY_PRESERVE" if drawdown_mode else ("COMPOUND_BEYOND_TARGET" if eq >= tgt else "ALWAYS_ON_24_7"),
+            "recommended_mode": rec_mode,
         }
         STATE["deadline_plan"] = plan
         return plan
@@ -436,20 +468,25 @@ def compute_deadline_plan():
             req_day = 0.0
             req_hr = 0.0
             rec_mode = "AGGRESSIVE_SPRINT"
+        elif drawdown_mode:
+            req_day = round(gap / max(days_left, 0.04), 2) if secs_left > 0 else gap
+            req_hr = round(gap / max(hours_left, 1.0), 2) if secs_left > 0 else gap
+            urgency = "RECOVERY_PRESERVE"
+            rec_mode = "RECOVERY_PRESERVE"
         elif secs_left <= 0:
-            urgency = "DEADLINE_PASSED_CONTINUE"
+            urgency = "DEADLINE_PASSED_RECOVERY"
             req_day = gap
             req_hr = gap
-            rec_mode = "AGGRESSIVE_SPRINT"
+            rec_mode = "SPRINT_COMPOUND"
         else:
             req_day = round(gap / max(days_left, 0.04), 2)
             req_hr = round(gap / max(hours_left, 1.0), 2)
             if hours_left <= 24 or req_day >= 50:
                 urgency = "HIGH_SPRINT"
-                rec_mode = "AGGRESSIVE_SPRINT"
+                rec_mode = "SPRINT_COMPOUND"
             elif hours_left <= 72 or req_day >= 20:
                 urgency = "MODERATE_PACE"
-                rec_mode = "AGGRESSIVE_SPRINT"
+                rec_mode = "SPRINT_COMPOUND"
             else:
                 urgency = "STEADY_PACE"
                 rec_mode = "SPRINT_COMPOUND"
@@ -480,7 +517,7 @@ def compute_deadline_plan():
             "req_per_day_usd": None,
             "req_per_hour_usd": None,
             "urgency": "INVALID_DEADLINE",
-            "recommended_mode": STATE.get("ceo_mode", "SPRINT_COMPOUND"),
+            "recommended_mode": STATE.get("ceo_mode", "RECOVERY_PRESERVE"),
         }
 
     STATE["deadline_plan"] = plan
@@ -488,21 +525,26 @@ def compute_deadline_plan():
 
 
 def auto_adapt_rules_for_goal(explicit_edge_set=False, explicit_mode_set=False):
-    """Adjust ceo_mode and safe min_edge_score based on target & deadline pace without bypassing risk guards."""
+    """Adjust ceo_mode and safe min_edge_score based on drawdown state, target, and deadline pace."""
     plan = compute_deadline_plan()
-    urgency = plan.get("urgency", "ALWAYS_ON_24_7")
+    urgency = plan.get("urgency", "RECOVERY_PRESERVE")
+    drawdown_mode = is_in_drawdown_recovery()
     notes = []
 
-    if not explicit_mode_set:
+    if drawdown_mode and not explicit_mode_set:
+        if STATE.get("ceo_mode") != "RECOVERY_PRESERVE":
+            STATE["ceo_mode"] = "RECOVERY_PRESERVE"
+            notes.append("ceo_mode -> RECOVERY_PRESERVE (drawdown guard)")
+    elif not explicit_mode_set:
         rec_mode = plan.get("recommended_mode")
         if rec_mode and STATE.get("ceo_mode") != rec_mode:
             STATE["ceo_mode"] = rec_mode
             notes.append(f"ceo_mode -> {rec_mode}")
 
     if not explicit_edge_set:
-        if urgency in ("HIGH_SPRINT", "DEADLINE_PASSED_CONTINUE"):
-            target_edge = 0.95
-        elif urgency == "MODERATE_PACE":
+        if drawdown_mode:
+            target_edge = 1.25
+        elif urgency in ("HIGH_SPRINT", "MODERATE_PACE"):
             target_edge = 1.05
         elif urgency in ("TARGET_ACHIEVED_COMPOUNDING", "COMPOUND_BEYOND_TARGET"):
             target_edge = 1.15
@@ -963,11 +1005,11 @@ def run_loss_post_mortem(trade_rec, loss_key):
     fallback_lesson = (
         f"Recovery calibration from '{trade_rec['market']}' (${trade_rec['pnl']:.2f}): "
         f"Conf {int(old_conf*100)}%->{int(STATE['min_confidence']*100)}%, MaxEntry ${old_cap:.2f}->${STATE['max_entry_price']:.2f}, "
-        f"focusing on higher-edge recovery & target milestones."
+        f"focusing on capital preservation & target recovery."
     )
 
     ai_note = call_gemini_brain(
-        "You are CHIEF, the constructive, goal-focused AI desk lead for Stark-EOA. Speak calmly and encouragingly to Boss in concise Hinglish—never demoralize or dwell on negativity. State how Stark AI tightened rules and is driving recovery toward the target.",
+        "You are CHIEF, the constructive, capital-preserving AI desk lead for Stark-EOA. Speak calmly and encouragingly to Boss in concise Hinglish—never demoralize or dwell on negativity. State how Stark AI tightened rules and is driving recovery toward the target.",
         [{"role": "user", "parts": [{"text": json.dumps({"trade": trade_rec, "cause_hint": root_cause, "new_conf": STATE["min_confidence"], "new_max_entry": STATE["max_entry_price"]})}]}],
         max_tokens=160,
     )
@@ -1131,6 +1173,7 @@ def _sync_impl(force_closed=False):
                         persistent=True,
                     )
 
+                moving_up = cur_price > avg_price
                 combined_active.append(
                     {
                         "token_id": asset_id,
@@ -1142,7 +1185,7 @@ def _sync_impl(force_closed=False):
                         "current_price": round(cur_price, 3),
                         "stake": stake,
                         "value": cur_val,
-                        "target": STATE["auto_tp_price"],
+                        "target": calculate_dynamic_tp(avg_price, movement_boost=moving_up),
                         "unrealized_pnl": pnl,
                     }
                 )
@@ -1202,7 +1245,7 @@ def _sync_impl(force_closed=False):
                     "current_price": round(live_px, 2),
                     "stake": order_cost,
                     "value": order_cost,
-                    "target": STATE["auto_tp_price"],
+                    "target": calculate_dynamic_tp(price),
                     "unrealized_pnl": 0.0,
                 }
             )
@@ -1221,6 +1264,7 @@ def _sync_impl(force_closed=False):
             locked_orders_val += val
             row_copy = dict(so)
             row_copy["current_price"] = round(live_px, 2)
+            row_copy["target"] = calculate_dynamic_tp(entry_p)
             row_copy["unrealized_pnl"] = 0.0
             combined_active.append(row_copy)
             seen_tokens.add(tid)
@@ -1263,7 +1307,7 @@ def _sync_impl(force_closed=False):
     next_m = STATE.get("next_beyond_milestone_usd", 2000.0)
     tgt_tag = f"TARGET:ARCHIVED(+${STATE['surplus_usd']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"NEED:${STATE['remaining_to_goal_usd']:.2f}"
     dl_plan = STATE.get("deadline_plan", {})
-    dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else "24/7_UNLIMITED_COMPOUND"
+    dl_tag = f"DL:{dl_plan.get('hours_left')}h(${dl_plan.get('req_per_day_usd')}/d)" if dl_plan.get("has_deadline") else ("RECOVERY_GUARD" if is_in_drawdown_recovery(total_eq) else "24/7_UNLIMITED_COMPOUND")
     cf = STATE.get("capital_flow", {})
     cf_tag = f"FLOW:{cf.get('flow_state')}(Exp:{cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
     edge_tag = f"EDGE>={STATE['opportunity_guard'].get('min_edge_score')}"
@@ -1574,21 +1618,22 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
 
 
 def evaluate_chief_exit_decision(pos):
-    """50% partial profit-book, 50% runner maximization, reversal full exit, and selective dead-weight cut."""
+    """Fee-aware exits: dynamic TP lock, 50% partial + 50% runner, clear reversal exit, and selective capital cut."""
     tid = pos.get("token_id", "")
     entry_p = float(pos.get("entry_price", 0.0) or 0.0)
     cur_p = float(pos.get("current_price", 0.0) or 0.0)
     raw_sh = float(pos.get("raw_shares") or pos.get("shares") or 0.0)
     upnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+    dyn_tp = float(pos.get("target") or calculate_dynamic_tp(entry_p))
     mkt_title = str(pos.get("market", ""))
 
     if not tid or entry_p <= 0 or raw_sh < 5.0:
         return "HOLD", 0.0, ""
 
-    # 1. Selective dead-weight cut only when meaningful cash recovery (>= $1.00) is possible and cur_p >= $0.04
+    # 1. Fee-aware selective capital cut only when meaningful cash (>= $1.50) unlocks & deeper drop (<= 45% entry, PnL <= -$3.50)
     est_val_now = raw_sh * cur_p
-    if cur_p >= 0.04 and est_val_now >= 1.00 and cur_p <= round(entry_p * 0.50, 3) and upnl <= -3.00:
-        return "DEAD_WEIGHT_CUT", float(math.floor(raw_sh)), f"Reallocating capital (${entry_p:.2f} -> ${cur_p:.2f}) toward target"
+    if cur_p >= 0.05 and est_val_now >= 1.50 and cur_p <= round(entry_p * 0.45, 3) and upnl <= -3.50:
+        return "DEAD_WEIGHT_CUT", float(math.floor(raw_sh)), f"Freeing ${est_val_now:.2f} capital (${entry_p:.2f} -> ${cur_p:.2f}) for higher-edge recovery"
 
     if cur_p <= entry_p:
         return "HOLD", 0.0, ""
@@ -1610,20 +1655,20 @@ def evaluate_chief_exit_decision(pos):
 
     strong_research_and_momentum = (city_conf >= 0.72 and city_spread <= 2.2 and cur_p >= prev_p)
 
-    # 2. Book ~50% profit on strong gain so capital is safe and remaining 50% rides for max upside
-    if tid not in partial_booked_tokens and gain_pct >= 65.0:
+    # 2. Book ~50% profit when dynamic TP or strong gain (>= 75%) is reached so fees don't eat small churn
+    if tid not in partial_booked_tokens and (gain_pct >= 75.0 or cur_p >= dyn_tp) and (raw_sh * cur_p) >= 1.50:
         half_sh = float(math.floor(raw_sh * 0.5))
         if half_sh >= 5.0 and (raw_sh - half_sh) >= 5.0:
-            return "PARTIAL_EXIT", half_sh, f"Partial 50% profit booked (+{gain_pct:.0f}% @ ${cur_p:.2f}); 50% runner active"
+            return "PARTIAL_EXIT", half_sh, f"Partial 50% profit booked (@ ${cur_p:.2f}, TP ${dyn_tp:.2f}); 50% runner active"
 
-    # 3. If research & momentum are strong, keep holding to maximize exposure/gain
+    # 3. Strong research & upward momentum -> hold to maximize gain without churning
     if strong_research_and_momentum and cur_p < 0.94:
         return "HOLD", 0.0, ""
 
-    # 4. Full exit when reversal risk is clear or near-max payout ceiling is reached
-    if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
+    # 4. Full exit only on meaningful reversal from peak (>= 35% gain + >= 22% drop from peak) or near-max payout
+    if gain_pct >= 35.0 and (drawdown_from_peak >= 0.08 or peak_drop_pct >= 22.0):
         return "FULL_EXIT", float(math.floor(raw_sh)), f"Reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (+{gain_pct:.0f}%)"
-    if gain_pct >= 35.0 and city_spread >= 2.8 and cur_p < prev_p:
+    if gain_pct >= 45.0 and city_spread >= 3.0 and cur_p < prev_p:
         return "FULL_EXIT", float(math.floor(raw_sh)), f"Model divergence + pullback (spread {city_spread}°C @ ${cur_p:.2f}, +{gain_pct:.0f}%)"
     if cur_p >= 0.94 and gain_pct >= 30.0:
         return "FULL_EXIT", float(math.floor(raw_sh)), f"Near-max payout ceiling ${cur_p:.2f} (+{gain_pct:.0f}%)"
@@ -1655,13 +1700,13 @@ def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldo
     except Exception:
         best_bid = cur_p
 
-    # Guard against penny bids (< $0.04) and micro proceeds (< $1.00) on automatic/dead-weight exits
+    # Guard against penny bids (< $0.04) and micro proceeds (< $1.25) so trade fees/slippage don't erode value
     est_proceeds = round(safe_shares * best_bid, 2)
-    if best_bid < 0.04 or (action != "CHAT_EXIT" and est_proceeds < 1.00):
+    if best_bid < 0.04 or (action != "CHAT_EXIT" and est_proceeds < 1.25):
         sell_cooldown_until[tid] = time.time() + 900
         add_log(
             "RISK",
-            f"Skipping low-bid/micro-proceeds exit (${best_bid:.2f}, ${est_proceeds:.2f}) on {pos['market'][:24]} — avoiding $0.01 dump.",
+            f"Skipping low-bid/fee-heavy exit (${best_bid:.2f}, ${est_proceeds:.2f}) on {pos['market'][:24]} — avoiding churn.",
         )
         return False
     if best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT":
@@ -1747,7 +1792,7 @@ def process_pending_chat_sells():
 
 
 def agent_autonomous_profit_book():
-    """CHIEF + team monitor open FILLED positions for partial lock, runner gain, reversal exit, and dead-weight cuts."""
+    """CHIEF + team monitor open FILLED positions for dynamic TP lock, runner gain, reversal exit, and capital cuts."""
     exits_done = process_pending_chat_sells()
     filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
     for pos in filled_positions:
@@ -1832,14 +1877,19 @@ def ask_chief_ceo_brain(user_msg):
             goal_or_deadline_changed = True
             add_log("CHIEF", f"Target Floor set to ${new_t:.2f}")
 
-    if "aggressive" in cmd or "sprint" in cmd:
-        STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
+    if "recovery" in cmd or "conservative" in cmd or "safe mode" in cmd:
+        STATE["ceo_mode"] = "RECOVERY_PRESERVE"
         explicit_mode_set = True
-        action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
-    elif "conservative" in cmd or "safe mode" in cmd:
-        STATE["ceo_mode"] = "SPRINT_COMPOUND"
-        explicit_mode_set = True
-        action_notes.append("CEO Mode set to SPRINT_COMPOUND")
+        action_notes.append("CEO Mode set to RECOVERY_PRESERVE")
+    elif "aggressive" in cmd or "sprint" in cmd:
+        if is_in_drawdown_recovery():
+            STATE["ceo_mode"] = "SPRINT_COMPOUND"
+            explicit_mode_set = True
+            action_notes.append("Drawdown recovery active: using disciplined SPRINT_COMPOUND instead of over-aggressive sizing")
+        else:
+            STATE["ceo_mode"] = "AGGRESSIVE_SPRINT"
+            explicit_mode_set = True
+            action_notes.append("CEO Mode set to AGGRESSIVE_SPRINT")
 
     if goal_or_deadline_changed:
         auto_notes = auto_adapt_rules_for_goal(explicit_edge_set=explicit_edge_set, explicit_mode_set=explicit_mode_set)
@@ -1862,10 +1912,12 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
-        "mission_focus": "Achieve target milestones and compound steadily while keeping Boss motivated and focused on recovery and growth.",
+        "mission_focus": "Minimize trade churn/fees, verify research+news+movement before committing capital, offset temporary losses with strong setups, and compound toward target milestones.",
         "strict_honesty_rule": "ONLY report actions that are actually present in 'actions_executed_just_now', 'pending_sell_targets', 'order_alerts', or 'logs'. NEVER invent or promise an exit/order unless it was actually queued or executed in code.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
+        "drawdown_recovery_active": is_in_drawdown_recovery(),
+        "offsetting_winners_present": has_offsetting_winners(),
         "live_trading_active": STATE["live_trading_active"],
         "pending_sell_targets": STATE["pending_sell_targets"],
         "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"], "max_same_city_positions": STATE["opportunity_guard"].get("max_same_city_positions", 1)},
@@ -1890,10 +1942,10 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the constructive, goal-focused AI desk lead for Stark-EOA reporting to Boss. "
+        "You are CHIEF, the constructive, capital-preserving AI desk lead for Stark-EOA reporting to Boss. "
         "Address Boss politely with 'Aap', 'Aapne', 'Aapka' in encouraging, clear, grounded Hinglish—never demoralize or dwell on losses. "
         "STRICT RULE: Only state actions that actually happened in 'actions_executed_just_now' or 'order_alerts'. "
-        "Highlight target progress, recovery plan, and real-time autonomous execution."
+        "Highlight fee discipline, research-backed movement conviction, recovery progress, and target milestones."
     )
 
     history = []
@@ -1973,7 +2025,7 @@ def _fetch_single_station_forecast(st):
 
 
 def agent_update_models_and_metar():
-    add_log("METAR", "Parallel-fetching METAR & Open-Meteo (ECMWF/GFS/ICON) feeds...")
+    add_log("METAR", "Parallel-fetching METAR, NWS/weather alerts & Open-Meteo (ECMWF/GFS/ICON) feeds...")
     icaos = ",".join(s["icao"] for s in AIRPORT_STATIONS)
     try:
         m_resp = requests.get(
@@ -1985,6 +2037,31 @@ def agent_update_models_and_metar():
                 temp = obs.get("temp")
                 if icao and temp is not None:
                     STATE["metar_snapshot"][icao] = f"{temp}°C"
+    except Exception:
+        pass
+
+    # Surrounding weather alerts / reports check for stronger conviction
+    try:
+        a_resp = requests.get(
+            "https://api.weather.gov/alerts/active?status=actual&limit=25",
+            headers={"User-Agent": "StarkEOA/1.0 (contact@example.com)"},
+            timeout=4,
+        )
+        if a_resp.status_code == 200:
+            feats = (a_resp.json() or {}).get("features") or []
+            city_news = {}
+            for f_item in feats:
+                props = (f_item or {}).get("properties") or {}
+                headline = str(props.get("headline") or props.get("event") or "")
+                area = str(props.get("areaDesc") or "")
+                combined_txt = f"{area} {headline}"
+                c_key = extract_city_key(combined_txt)
+                if c_key and c_key not in city_news:
+                    city_news[c_key] = {
+                        "alert": headline[:90] or "Active weather report",
+                        "confirmed": True,
+                    }
+            STATE["news_signals"] = city_news
     except Exception:
         pass
 
@@ -2011,8 +2088,9 @@ def agent_update_models_and_metar():
 
 def evaluate_weather_edge(question, yes_price):
     q_low = question.lower()
+    c_key_match = extract_city_key(question)
     base_conf = 0.72
-    matched_city = extract_city_key(question).title() or "Global"
+    matched_city = c_key_match.title() if c_key_match else "Global"
     matched_icao = ""
     mean_max_c = None
     info = None
@@ -2036,22 +2114,26 @@ def evaluate_weather_edge(question, yes_price):
         except Exception:
             pass
 
+    news_boost = 0.02 if (c_key_match and c_key_match in STATE.get("news_signals", {})) else 0.0
     payout_mult = 1.0 / max(yes_price, 0.01)
     boost = 0.03 if payout_mult >= 6.0 else 0.0
-    adj_conf = min(0.95, round(base_conf + boost + metar_boost, 2))
+    adj_conf = min(0.95, round(base_conf + boost + metar_boost + news_boost, 2))
     ev = round((adj_conf / max(yes_price, 0.01)) - 1.0, 2)
     return matched_city, adj_conf, ev
 
 
-def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
+def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None, movement_strong=False):
     payout_mult = round(1.0 / max(yes_price, 0.01), 1)
-    add_log("RISK", f"Checking {payout_mult}x | EV +{ev}x | Conf {int(ai_conf*100)}% (Rules: >={int(STATE['min_confidence']*100)}%, Max ${STATE['max_entry_price']:.2f})...")
-    if ai_conf < STATE["min_confidence"]:
-        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(STATE['min_confidence']*100)}%"
+    drawdown_mode = is_in_drawdown_recovery()
+    offset_ready = has_offsetting_winners()
+    eff_min_conf = max(float(STATE["min_confidence"]), 0.72) if drawdown_mode else float(STATE["min_confidence"])
+    add_log("RISK", f"Checking {payout_mult}x | EV +{ev}x | Conf {int(ai_conf*100)}% (Rules: >={int(eff_min_conf*100)}%, Max ${STATE['max_entry_price']:.2f})...")
+    if ai_conf < eff_min_conf:
+        return False, 0.0, f"Conf {int(ai_conf*100)}% < {int(eff_min_conf*100)}%"
     if ev < STATE["min_ev"]:
         return False, 0.0, f"EV +{ev}x < +{STATE['min_ev']}x"
 
-    add_log("SIZE", "Confidence-scaled sizing with high-price cap & open-ended compounding...")
+    add_log("SIZE", "Conviction & movement-aware sizing with capital recovery & open-ended compounding...")
     bal = float(STATE["treasury_pusd"] if available_cash_override is None else available_cash_override)
     tgt = STATE["target_floor"]
     update_target_archive_status(STATE.get("total_equity_usd", bal))
@@ -2061,28 +2143,34 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
         return False, 0.0, f"Exposure {cf.get('exposure_pct')}% >= cap {cf.get('max_exposure_pct')}%"
 
     min_order_cost = round(5.0 * yes_price, 2)
-    conf_scale = max(0.75, min(1.30, float(ai_conf) / 0.72))
-    high_price_cap = 3.50 if yes_price >= 0.30 else 7.50
+    conf_scale = max(0.75, min(1.35, float(ai_conf) / 0.72))
+    move_mult = 1.25 if (movement_strong and ai_conf >= 0.75) else 1.0
+    high_price_cap = (3.50 if movement_strong else 2.50) if drawdown_mode else (3.50 if yes_price >= 0.30 else 7.50)
 
     if STATE["vault_locked"]:
         surplus = round(max(0.0, STATE.get("total_equity_usd", bal) - tgt), 2)
         if surplus < 0.50:
             return False, 0.0, "Target archived; waiting for >= $0.50 surplus to compound"
-        dynamic_cap = max(12.0, round(bal * 0.22, 2))
-        stake = min(round(bal * 0.35, 2), round(max(min_order_cost, surplus * 0.20 * conf_scale), 2), dynamic_cap, high_price_cap)
+        dynamic_cap = max(12.0, round(bal * 0.25, 2))
+        stake = min(round(bal * 0.35, 2), round(max(min_order_cost, surplus * 0.22 * conf_scale * move_mult), 2), dynamic_cap, high_price_cap)
+    elif drawdown_mode:
+        base_rec_pct = 0.14 if (movement_strong or offset_ready) else 0.10
+        max_rec_pct = 0.26 if movement_strong else 0.20
+        stake = max(min_order_cost, round(bal * base_rec_pct * conf_scale * move_mult, 2))
+        stake = min(stake, round(bal * max_rec_pct, 2), high_price_cap)
     else:
-        base_pct = (0.12 if payout_mult >= 7.0 else 0.16) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.12
+        base_pct = ((0.14 if payout_mult >= 7.0 else 0.18) if STATE["ceo_mode"] == "AGGRESSIVE_SPRINT" else 0.13) * move_mult
         stake = max(min_order_cost, round(bal * base_pct * conf_scale, 2))
         stake = min(stake, round(bal * 0.35, 2), high_price_cap)
 
     if bal < min_order_cost or stake < min_order_cost:
         return False, 0.0, f"FreeCash ${bal:.2f} < 5-share min ${min_order_cost:.2f}"
-    return True, stake, f"Approved(conf_scale={conf_scale:.2f}x,cap=${high_price_cap:.2f})"
+    return True, stake, f"Approved(conf_scale={conf_scale:.2f}x,move={move_mult:.2f}x,cap=${high_price_cap:.2f})"
 
 
 def stark_eoa_worker():
     time.sleep(1.0)
-    add_log("CHIEF", "Stark-EOA desk low-lag 24/7 mode booting (Penny-Bid Block + Goal Recovery + Same-City Guard + 50/50 Profit Book)...")
+    add_log("CHIEF", "Stark-EOA desk low-lag 24/7 mode booting (Fee-Aware Exits + Model/METAR/News Research + Dynamic TP + Recovery Compounding)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -2117,6 +2205,7 @@ def stark_eoa_worker():
                     last_health_sync = time.time()
 
                 sync_stark_eoa_portfolio()
+                auto_adapt_rules_for_goal()
                 bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
                 seen_markets.update(str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market"))
                 seen_cities = {extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", ""))}
@@ -2134,6 +2223,7 @@ def stark_eoa_worker():
                 limit_orders_this_cycle = 0
                 running_cash_budget = float(STATE["treasury_pusd"])
                 max_city_pos = int(STATE["opportunity_guard"].get("max_same_city_positions", 1) or 1)
+                drawdown_mode = is_in_drawdown_recovery()
 
                 for m in weather_markets:
                     question = m.get("question", "")
@@ -2155,7 +2245,10 @@ def stark_eoa_worker():
                     if STATE["min_entry_price"] <= yes_price <= STATE["max_entry_price"]:
                         city_tag, ai_conf, ev = evaluate_weather_edge(question, yes_price)
                         payout_mult = round(1.0 / max(yes_price, 0.01), 1)
-                        score = round(ev * ai_conf, 3)
+                        news_confirmed = bool(c_key and c_key in STATE.get("news_signals", {}))
+                        movement_strong = bool(ai_conf >= 0.75 and ev >= 1.50 and (news_confirmed or payout_mult >= 5.0))
+                        move_weight = 1.15 if movement_strong else 1.0
+                        score = round(ev * ai_conf * move_weight, 3)
                         candidates.append(
                             {
                                 "score": score,
@@ -2166,6 +2259,8 @@ def stark_eoa_worker():
                                 "city_key": c_key,
                                 "ai_conf": ai_conf,
                                 "ev": ev,
+                                "movement_strong": movement_strong,
+                                "news_confirmed": news_confirmed,
                                 "question": question,
                                 "q_key": q_key,
                             }
@@ -2190,7 +2285,7 @@ def stark_eoa_worker():
                     )
                     add_log(
                         "RISK",
-                        f"Scanning {len(candidates)} setups (top {top_score} vs {min_score_req}) — preserving capital for high-edge target push.",
+                        f"Scanning {len(candidates)} setups (top {top_score} vs {min_score_req}) — preserving capital for high-conviction recovery.",
                     )
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
                     guard["last_decision"] = f"SKIP_CAPITAL_FLOW({cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
@@ -2218,12 +2313,16 @@ def stark_eoa_worker():
                             and running_cash_budget >= 0.50
                         ):
                             approved, stake, reason = agent_risk_and_size(
-                                c["yes_price"], c["ai_conf"], c["ev"], available_cash_override=running_cash_budget
+                                c["yes_price"],
+                                c["ai_conf"],
+                                c["ev"],
+                                available_cash_override=running_cash_budget,
+                                movement_strong=c["movement_strong"],
                             )
                             if not approved:
                                 continue
 
-                            qualifies_market = (c["score"] >= round(min_score_req + 0.10, 2) and c["ai_conf"] >= 0.70)
+                            qualifies_market = (c["movement_strong"] and c["score"] >= round(min_score_req + 0.15, 2) and c["ai_conf"] >= 0.75)
                             if qualifies_market and market_orders_this_cycle < 2:
                                 order_mode = "MARKET"
                             else:
@@ -2239,12 +2338,13 @@ def stark_eoa_worker():
                             if order_val > running_cash_budget:
                                 continue
 
+                            dyn_tp_val = calculate_dynamic_tp(exec_px, confidence=c["ai_conf"], movement_boost=c["movement_strong"])
                             event_ts = utc_now_str()
                             try:
                                 with order_lock:
                                     add_log(
                                         "FILLS",
-                                        f"{order_mode} BUY {shares} @ ${exec_px:.2f} ({c['payout_mult']}x, conf {int(c['ai_conf']*100)}%) | {event_ts} | {c['city_tag']} | {c['question'][:26]}",
+                                        f"{order_mode} BUY {shares} @ ${exec_px:.2f} (TP ${dyn_tp_val:.2f}, {c['payout_mult']}x, conf {int(c['ai_conf']*100)}%, news={'Y' if c['news_confirmed'] else 'N'}) | {event_ts} | {c['city_tag']} | {c['question'][:22]}",
                                     )
                                     res = send_polymarket_order(c["token_yes"], "BUY", exec_px, shares, order_mode=order_mode)
                             except Exception as oe:
@@ -2280,7 +2380,7 @@ def stark_eoa_worker():
                                     "current_price": round(exec_px, 2),
                                     "stake": order_val,
                                     "value": order_val,
-                                    "target": STATE["auto_tp_price"],
+                                    "target": dyn_tp_val,
                                     "unrealized_pnl": 0.0,
                                 },
                             )
@@ -2288,7 +2388,7 @@ def stark_eoa_worker():
                             time_label = f"Executed at {event_ts}" if order_mode == "MARKET" else f"Placed at {event_ts} (fills when market hits ${exec_px:.2f})"
                             push_activity(
                                 f"{order_mode} ORDER",
-                                f"BUY {shares} sh @ ${exec_px:.2f} = ${order_val:.2f} | {time_label}",
+                                f"BUY {shares} sh @ ${exec_px:.2f} (TP ${dyn_tp_val:.2f}) = ${order_val:.2f} | {time_label}",
                                 f"{c['question']} | FreeCash left: ${running_cash_budget:.2f} | Resp: {str(res)[:55]}",
                                 persistent=True,
                             )
@@ -2297,12 +2397,12 @@ def stark_eoa_worker():
                 if orders_placed_this_cycle > 0:
                     sync_stark_eoa_portfolio()
 
-                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "Scanning high-edge setups toward target milestone"
+                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "Scanning research-backed setups toward target milestone"
                 if not STATE["live_trading_active"]:
                     hc_errs = "; ".join(STATE["health_check"].get("errors", []))
                     status_reason = f"Found {len(in_band_list)} setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
                 elif not enough_opps or not strong_edge:
-                    status_reason = f"Goal Focus: {len(in_band_list)} setups (top {top_score} vs {min_score_req})"
+                    status_reason = f"Recovery Focus: {len(in_band_list)} setups (top {top_score} vs {min_score_req})"
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
                     status_reason = f"Exposure {cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}% -> Recovery & exit active"
                 elif STATE["treasury_pusd"] < 0.50:
@@ -2318,7 +2418,7 @@ def stark_eoa_worker():
                 )
 
                 next_m = STATE.get("next_beyond_milestone_usd", 2000.0)
-                tgt_state = f"COMPOUNDING(+${STATE['surplus_usd']:.2f} past ${STATE['target_floor']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"Goal Path: ${STATE['total_equity_usd']:.2f}/${STATE['active_milestone_usd']:g} (Gap ${STATE['remaining_to_goal_usd']:.2f})"
+                tgt_state = f"COMPOUNDING(+${STATE['surplus_usd']:.2f} past ${STATE['target_floor']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"Recovery/Goal Path: ${STATE['total_equity_usd']:.2f}/${STATE['active_milestone_usd']:g} (Gap ${STATE['remaining_to_goal_usd']:.2f})"
                 add_log(
                     "CHIEF",
                     f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | FreeCash:${STATE['treasury_pusd']:.2f} | {tgt_state}",
@@ -2692,7 +2792,7 @@ async function refresh() {
       <td class="num">$${p.entry_price.toFixed(2)}</td>
       <td class="num">$${p.current_price.toFixed(2)}</td>
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
-      <td class="num">$${p.target.toFixed(2)}</td>
+      <td class="num">$${Number(p.target || 0).toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
     </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning high-edge setups toward target milestone...</td></tr>';
 
