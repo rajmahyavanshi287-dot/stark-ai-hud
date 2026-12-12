@@ -29,7 +29,7 @@ TELEGRAM_BOT_TOKEN = os.getenv("TELEGRAM_BOT_TOKEN", "").strip()
 TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID", "").strip()
 
 BROWSER_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/537.36",
+    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/131.0.0.0 Safari/137.36",
     "Accept": "application/json",
     "Origin": "https://polymarket.com",
     "Referer": "https://polymarket.com/",
@@ -192,7 +192,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Boss, Stark-EOA desk low-lag real-time mode mein active hai. Humara focus target recovery, compounding, aur goal achievement par hai—poori execution team khud handle kar rahi hai."
+            "text": "Boss, Stark-EOA desk low-lag real-time mode mein active hai. Penny-bid ($0.01) exits block kiye gaye hain aur humara focus target recovery, compounding, aur goal achievement par hai."
         }
     ],
 }
@@ -1574,7 +1574,7 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
 
 
 def evaluate_chief_exit_decision(pos):
-    """50% partial profit-book, 50% runner maximization, reversal full exit, and dead-weight deep-loss cut."""
+    """50% partial profit-book, 50% runner maximization, reversal full exit, and selective dead-weight cut."""
     tid = pos.get("token_id", "")
     entry_p = float(pos.get("entry_price", 0.0) or 0.0)
     cur_p = float(pos.get("current_price", 0.0) or 0.0)
@@ -1585,9 +1585,10 @@ def evaluate_chief_exit_decision(pos):
     if not tid or entry_p <= 0 or raw_sh < 5.0:
         return "HOLD", 0.0, ""
 
-    # 1. Dead-weight cut to free stuck capital for goal recovery when exposure is high
-    if cur_p <= round(entry_p * 0.50, 3) and upnl <= -2.50:
-        return "DEAD_WEIGHT_CUT", float(math.floor(raw_sh)), f"Reallocating stuck capital (${entry_p:.2f} -> ${cur_p:.2f}) toward target"
+    # 1. Selective dead-weight cut only when meaningful cash recovery (>= $1.00) is possible and cur_p >= $0.04
+    est_val_now = raw_sh * cur_p
+    if cur_p >= 0.04 and est_val_now >= 1.00 and cur_p <= round(entry_p * 0.50, 3) and upnl <= -3.00:
+        return "DEAD_WEIGHT_CUT", float(math.floor(raw_sh)), f"Reallocating capital (${entry_p:.2f} -> ${cur_p:.2f}) toward target"
 
     if cur_p <= entry_p:
         return "HOLD", 0.0, ""
@@ -1654,16 +1655,20 @@ def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldo
     except Exception:
         best_bid = cur_p
 
-    if best_bid <= 0.0:
-        sell_cooldown_until[tid] = time.time() + 600
-        add_log("RISK", f"No active bid on {pos['market'][:24]} — holding until liquidity returns.")
+    # Guard against penny bids (< $0.04) and micro proceeds (< $1.00) on automatic/dead-weight exits
+    est_proceeds = round(safe_shares * best_bid, 2)
+    if best_bid < 0.04 or (action != "CHAT_EXIT" and est_proceeds < 1.00):
+        sell_cooldown_until[tid] = time.time() + 900
+        add_log(
+            "RISK",
+            f"Skipping low-bid/micro-proceeds exit (${best_bid:.2f}, ${est_proceeds:.2f}) on {pos['market'][:24]} — avoiding $0.01 dump.",
+        )
         return False
     if best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT":
         add_log("RISK", f"Thin bid (${best_bid:.2f}) on {pos['market'][:24]} — keeping position intact.")
         return False
 
-    sell_px = max(0.01, round(best_bid, 2))
-    est_proceeds = round(safe_shares * sell_px, 2)
+    sell_px = round(best_bid, 2)
     est_profit = round((sell_px - entry_p) * safe_shares, 2)
     event_ts = utc_now_str()
 
@@ -1694,7 +1699,6 @@ def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldo
     except Exception as se:
         err_txt = str(se)[:240]
         if "not enough balance / allowance" in err_txt.lower() or "400" in err_txt:
-            # Auto-cooldown for 30 min on balance/allowance mismatch so Stark team continues cleanly without Boss intervention
             sell_cooldown_until[tid] = time.time() + 1800
             add_log("FILLS", f"Conditional balance/allowance pending on {pos['market'][:24]} — 30m auto-cooldown set, continuing team ops.")
             return False
@@ -2078,7 +2082,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.0)
-    add_log("CHIEF", "Stark-EOA desk low-lag 24/7 mode booting (Goal Recovery + Same-City Guard + 50/50 Profit Book)...")
+    add_log("CHIEF", "Stark-EOA desk low-lag 24/7 mode booting (Penny-Bid Block + Goal Recovery + Same-City Guard + 50/50 Profit Book)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
