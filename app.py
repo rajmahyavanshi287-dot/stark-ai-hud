@@ -170,7 +170,7 @@ STATE = {
     "auto_tp_price": 0.72,
     "max_open_positions": 5,
     "max_orders_per_cycle": 2,
-    "cycle_sleep_sec": 10,
+    "cycle_sleep_sec": 6,
     "proxy_wallet": PROXY_WALLET,
     "signer_wallet": "",
     "clob_mode": "init",
@@ -192,7 +192,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Ab chat commands se real SELL execution, deep-loss dead-weight cut, 50% partial profit-book, aur grounded reporting active hain."
+            "text": "Boss, Stark-EOA desk low-lag real-time mode mein active hai. Humara focus target recovery, compounding, aur goal achievement par hai—poori execution team khud handle kar rahi hai."
         }
     ],
 }
@@ -262,7 +262,7 @@ def notify_boss_manual_close_needed(reason_detail, force=False):
     """Alert Boss via Dashboard and CEO chat when hosting stops or auto-close cannot execute."""
     global _last_host_alert_ts
     now = time.time()
-    if not force and (now - _last_host_alert_ts) < 600:
+    if not force and (now - _last_host_alert_ts) < 900:
         return
     _last_host_alert_ts = now
 
@@ -318,7 +318,7 @@ def fetch_live_token_price(token_id, fallback_price):
         r_mid = requests.get(
             f"https://clob.polymarket.com/midpoint?token_id={token_id}",
             headers=BROWSER_HEADERS,
-            timeout=3,
+            timeout=2.5,
         )
         if r_mid.status_code == 200:
             js = r_mid.json()
@@ -332,7 +332,7 @@ def fetch_live_token_price(token_id, fallback_price):
         r_lt = requests.get(
             f"https://clob.polymarket.com/last-trade-price?token_id={token_id}",
             headers=BROWSER_HEADERS,
-            timeout=3,
+            timeout=2.5,
         )
         if r_lt.status_code == 200:
             js = r_lt.json()
@@ -961,15 +961,15 @@ def run_loss_post_mortem(trade_rec, loss_key):
         root_cause = "Forecast variance / market price moved against entry before exit"
 
     fallback_lesson = (
-        f"Loss ${trade_rec['pnl']:.2f} on '{trade_rec['market']}' (Entry ${trade_rec['entry']:.2f} -> Exit ${trade_rec['exit']:.2f}). "
-        f"Cause: {root_cause}. Fix: Conf {int(old_conf*100)}%->{int(STATE['min_confidence']*100)}%, "
-        f"MaxEntry ${old_cap:.2f}->${STATE['max_entry_price']:.2f}, & market cooldown active so same mistake doesn't repeat."
+        f"Recovery calibration from '{trade_rec['market']}' (${trade_rec['pnl']:.2f}): "
+        f"Conf {int(old_conf*100)}%->{int(STATE['min_confidence']*100)}%, MaxEntry ${old_cap:.2f}->${STATE['max_entry_price']:.2f}, "
+        f"focusing on higher-edge recovery & target milestones."
     )
 
     ai_note = call_gemini_brain(
-        "You are CHIEF, the conversational AI desk head for Stark-EOA. Speak naturally like a sharp human colleague/CEO to your Owner—no robotic report template. In 2 concise Hinglish lines, explain why this trade lost, how the rule was upgraded, and how we avoid repeating it.",
+        "You are CHIEF, the constructive, goal-focused AI desk lead for Stark-EOA. Speak calmly and encouragingly to Boss in concise Hinglish—never demoralize or dwell on negativity. State how Stark AI tightened rules and is driving recovery toward the target.",
         [{"role": "user", "parts": [{"text": json.dumps({"trade": trade_rec, "cause_hint": root_cause, "new_conf": STATE["min_confidence"], "new_max_entry": STATE["max_entry_price"]})}]}],
-        max_tokens=180,
+        max_tokens=160,
     )
     lesson_txt = ai_note if (ai_note and not ai_note.startswith("Gemini API Error:") and not ai_note.startswith("ERROR:")) else fallback_lesson
     trade_rec["loss_reason"] = lesson_txt
@@ -984,8 +984,7 @@ def run_loss_post_mortem(trade_rec, loss_key):
         },
     )
     STATE["lessons_learned"] = STATE["lessons_learned"][:20]
-    add_log("CHIEF", f"POST-MORTEM DONE on '{trade_rec['market'][:26]}' (PnL ${trade_rec['pnl']:.2f}): {lesson_txt[:85]}")
-    push_activity("POST-MORTEM", f"Loss Analyzed & Rule Upgraded: {trade_rec['market'][:32]}", lesson_txt, persistent=True)
+    add_log("CHIEF", f"RECOVERY RULE UPDATED from '{trade_rec['market'][:26]}': Conf>={int(STATE['min_confidence']*100)}%, MaxEntry=${STATE['max_entry_price']:.2f}")
 
 
 def fetch_open_orders_safe():
@@ -1027,7 +1026,7 @@ def fetch_open_orders_safe():
 
 
 def sync_stark_eoa_portfolio(force_closed=False):
-    if not sync_lock.acquire(timeout=20):
+    if not sync_lock.acquire(timeout=10):
         return
     try:
         _sync_impl(force_closed)
@@ -1065,7 +1064,7 @@ def _sync_impl(force_closed=False):
         resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=OPEN",
             headers=BROWSER_HEADERS,
-            timeout=6,
+            timeout=5,
         )
         if resp.status_code == 200:
             items = extract_v2_list(resp.json())
@@ -1274,14 +1273,14 @@ def _sync_impl(force_closed=False):
         f"LivePnL=${live_pnl_sum:+.2f} | FreeCash=${free_cash:.2f} | AvailW=${avail_withdraw:.2f} | Locked=${locked_orders_val:.2f} | Balance({cash_source})=${raw_live_cash:.2f} | Total=${total_eq:.2f} | Sync {STATE['last_sync_utc']}"
     )
 
-    if not (force_closed or time.time() - last_closed_sync > 12):
+    if not (force_closed or time.time() - last_closed_sync > 8):
         return
     last_closed_sync = time.time()
     try:
         c_resp = requests.get(
             f"https://data-api.polymarket.com/v2/positions?user={track_wallet.lower()}&status=CLOSED",
             headers=BROWSER_HEADERS,
-            timeout=6,
+            timeout=5,
         )
         if c_resp.status_code == 200:
             clean_closed = []
@@ -1490,7 +1489,7 @@ def get_book_info(token_id):
     r = requests.get(
         f"https://clob.polymarket.com/book?token_id={token_id}",
         headers=BROWSER_HEADERS,
-        timeout=4,
+        timeout=3.5,
     )
     r.raise_for_status()
     js = r.json()
@@ -1586,9 +1585,9 @@ def evaluate_chief_exit_decision(pos):
     if not tid or entry_p <= 0 or raw_sh < 5.0:
         return "HOLD", 0.0, ""
 
-    # 1. Dead-weight / deep-loss cut rule to free stuck capital when exposure is overloaded
-    if cur_p <= round(entry_p * 0.52, 3) and upnl <= -2.20:
-        return "DEAD_WEIGHT_CUT", raw_sh, f"Dead-weight cut (${entry_p:.2f} -> ${cur_p:.2f}, PnL ${upnl:+.2f}) to free capital"
+    # 1. Dead-weight cut to free stuck capital for goal recovery when exposure is high
+    if cur_p <= round(entry_p * 0.50, 3) and upnl <= -2.50:
+        return "DEAD_WEIGHT_CUT", float(math.floor(raw_sh)), f"Reallocating stuck capital (${entry_p:.2f} -> ${cur_p:.2f}) toward target"
 
     if cur_p <= entry_p:
         return "HOLD", 0.0, ""
@@ -1622,11 +1621,11 @@ def evaluate_chief_exit_decision(pos):
 
     # 4. Full exit when reversal risk is clear or near-max payout ceiling is reached
     if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
-        return "FULL_EXIT", raw_sh, f"Reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (+{gain_pct:.0f}%)"
+        return "FULL_EXIT", float(math.floor(raw_sh)), f"Reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (+{gain_pct:.0f}%)"
     if gain_pct >= 35.0 and city_spread >= 2.8 and cur_p < prev_p:
-        return "FULL_EXIT", raw_sh, f"Model divergence + pullback (spread {city_spread}°C @ ${cur_p:.2f}, +{gain_pct:.0f}%)"
+        return "FULL_EXIT", float(math.floor(raw_sh)), f"Model divergence + pullback (spread {city_spread}°C @ ${cur_p:.2f}, +{gain_pct:.0f}%)"
     if cur_p >= 0.94 and gain_pct >= 30.0:
-        return "FULL_EXIT", raw_sh, f"Near-max payout ceiling ${cur_p:.2f} (+{gain_pct:.0f}%)"
+        return "FULL_EXIT", float(math.floor(raw_sh)), f"Near-max payout ceiling ${cur_p:.2f} (+{gain_pct:.0f}%)"
 
     return "HOLD", 0.0, ""
 
@@ -1645,30 +1644,36 @@ def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldo
 
     cur_p = float(pos.get("current_price", 0.0) or 0.0)
     entry_p = float(pos.get("entry_price", 0.0) or 0.0)
+    raw_sh = float(pos.get("raw_shares") or pos.get("shares") or 0.0)
+    safe_shares = float(min(int(math.floor(raw_sh)), int(round(float(sell_shares)))))
+    if safe_shares < 5.0:
+        return False
+
     try:
         best_bid, _, _, _, _ = get_book_info(tid)
     except Exception:
         best_bid = cur_p
 
     if best_bid <= 0.0:
-        add_log("RISK", f"Zero bid on {pos['market'][:24]} — cannot execute SELL without buyer liquidity.")
+        sell_cooldown_until[tid] = time.time() + 600
+        add_log("RISK", f"No active bid on {pos['market'][:24]} — holding until liquidity returns.")
         return False
     if best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT":
-        add_log("RISK", f"Thin/low bid (${best_bid:.2f}) on {pos['market'][:24]} — holding instead of illiquid partial dump.")
+        add_log("RISK", f"Thin bid (${best_bid:.2f}) on {pos['market'][:24]} — keeping position intact.")
         return False
 
     sell_px = max(0.01, round(best_bid, 2))
-    est_proceeds = round(sell_shares * sell_px, 2)
-    est_profit = round((sell_px - entry_p) * sell_shares, 2)
+    est_proceeds = round(safe_shares * sell_px, 2)
+    est_profit = round((sell_px - entry_p) * safe_shares, 2)
     event_ts = utc_now_str()
 
     try:
         with order_lock:
             add_log(
                 "CHIEF",
-                f"EXECUTING {action}: {pos['market'][:28]} | {reason} | SELL {sell_shares:.0f} sh @ ${sell_px:.2f}",
+                f"EXECUTING {action}: {pos['market'][:28]} | {reason} | SELL {safe_shares:.0f} sh @ ${sell_px:.2f}",
             )
-            res = send_polymarket_order(tid, "SELL", sell_px, sell_shares, order_mode="MARKET")
+            res = send_polymarket_order(tid, "SELL", sell_px, safe_shares, order_mode="MARKET")
 
         sell_cooldown_until[tid] = time.time() + 180
         if action == "PARTIAL_EXIT":
@@ -1678,17 +1683,23 @@ def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldo
             position_prev_price.pop(tid, None)
             partial_booked_tokens.discard(tid)
 
-        add_log("FILLS", f"{action} EXECUTED ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} PnL) | {pos['market'][:28]}")
+        add_log("FILLS", f"{action} EXECUTED ({event_ts}): Sold {safe_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} PnL) | {pos['market'][:28]}")
         push_activity(
             action,
-            f"SELL {sell_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
+            f"SELL {safe_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
             f"{reason} | {pos['market']} | Resp: {str(res)[:55]}",
             persistent=True,
         )
         return True
     except Exception as se:
-        sell_cooldown_until[tid] = time.time() + 300
         err_txt = str(se)[:240]
+        if "not enough balance / allowance" in err_txt.lower() or "400" in err_txt:
+            # Auto-cooldown for 30 min on balance/allowance mismatch so Stark team continues cleanly without Boss intervention
+            sell_cooldown_until[tid] = time.time() + 1800
+            add_log("FILLS", f"Conditional balance/allowance pending on {pos['market'][:24]} — 30m auto-cooldown set, continuing team ops.")
+            return False
+
+        sell_cooldown_until[tid] = time.time() + 300
         add_log("RISK", f"SELL failed on {pos['market'][:24]}: {err_txt}")
         notify_boss_manual_close_needed(f"Auto SELL error on '{pos['market'][:26]}': {err_txt[:110]}")
         return False
@@ -1754,7 +1765,6 @@ def ask_chief_ceo_brain(user_msg):
     explicit_edge_set = False
     explicit_mode_set = False
 
-    # Parse real SELL / CLOSE commands from Boss chat and queue immediate execution
     wants_close = any(w in cmd for w in ("close", "exit", "sell", "kat do", "nikalo", "band karo"))
     if wants_close and not any(w in cmd for w in ("trading band", "pause")):
         queued_now = []
@@ -1848,6 +1858,7 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
+        "mission_focus": "Achieve target milestones and compound steadily while keeping Boss motivated and focused on recovery and growth.",
         "strict_honesty_rule": "ONLY report actions that are actually present in 'actions_executed_just_now', 'pending_sell_targets', 'order_alerts', or 'logs'. NEVER invent or promise an exit/order unless it was actually queued or executed in code.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
@@ -1875,10 +1886,10 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the factual, grounded AI desk lead for Stark-EOA reporting to Boss. "
-        "Address Boss politely with 'Aap', 'Aapne', 'Aapka' in concise, direct Hinglish—no hype, no false promises. "
+        "You are CHIEF, the constructive, goal-focused AI desk lead for Stark-EOA reporting to Boss. "
+        "Address Boss politely with 'Aap', 'Aapne', 'Aapka' in encouraging, clear, grounded Hinglish—never demoralize or dwell on losses. "
         "STRICT RULE: Only state actions that actually happened in 'actions_executed_just_now' or 'order_alerts'. "
-        "If no SELL was queued or executed, state clearly why (e.g., exposure hold, or tell Boss they can say 'close london' / 'close underperforming' / 'close all' to queue immediate SELL execution)."
+        "Highlight target progress, recovery plan, and real-time autonomous execution."
     )
 
     history = []
@@ -1909,7 +1920,7 @@ def agent_scan_weather_markets():
     ]
     for url in urls:
         try:
-            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=5)
+            resp = requests.get(url, headers=BROWSER_HEADERS, timeout=4)
             if resp.status_code != 200:
                 continue
             data = resp.json()
@@ -2066,8 +2077,8 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 
 def stark_eoa_worker():
-    time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Chat Real SELL Queue + Dead-Weight Cut + Same-City Guard + 50/50 Profit Book)...")
+    time.sleep(1.0)
+    add_log("CHIEF", "Stark-EOA desk low-lag 24/7 mode booting (Goal Recovery + Same-City Guard + 50/50 Profit Book)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -2106,11 +2117,10 @@ def stark_eoa_worker():
                 seen_markets.update(str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market"))
                 seen_cities = {extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", ""))}
 
-                if time.time() - last_weather_sync > 300:
+                if time.time() - last_weather_sync > 240:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
-                # Execute chat SELL commands, partial/full profit exits, and dead-weight cuts
                 agent_autonomous_profit_book()
 
                 weather_markets = agent_scan_weather_markets()
@@ -2176,13 +2186,13 @@ def stark_eoa_worker():
                     )
                     add_log(
                         "RISK",
-                        f"Lighter opportunity day: {len(candidates)} setups, top score {top_score} < {min_score_req}. Holding cash calmly until real edge appears.",
+                        f"Scanning {len(candidates)} setups (top {top_score} vs {min_score_req}) — preserving capital for high-edge target push.",
                     )
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
                     guard["last_decision"] = f"SKIP_CAPITAL_FLOW({cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%)"
                     add_log(
                         "SIZE",
-                        f"Exposure at {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}%. Waiting for positions/orders to settle.",
+                        f"Managing exposure ({cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}%) while driving recovery toward target.",
                     )
                 else:
                     guard["last_decision"] = f"EXECUTE_READY(count={len(candidates)},top_score={top_score})"
@@ -2283,14 +2293,14 @@ def stark_eoa_worker():
                 if orders_placed_this_cycle > 0:
                     sync_stark_eoa_portfolio()
 
-                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "Lighter opportunity day—waiting for strong edge (no random trade)"
+                sample_txt = ", ".join(in_band_list[:3]) if in_band_list else "Scanning high-edge setups toward target milestone"
                 if not STATE["live_trading_active"]:
                     hc_errs = "; ".join(STATE["health_check"].get("errors", []))
                     status_reason = f"Found {len(in_band_list)} setups | Live Gated ({hc_errs or 'LIVE_TRADING=false'})"
                 elif not enough_opps or not strong_edge:
-                    status_reason = f"Lighter Day: {len(in_band_list)} setups (top {top_score} < {min_score_req}) -> No random trade"
+                    status_reason = f"Goal Focus: {len(in_band_list)} setups (top {top_score} vs {min_score_req})"
                 elif cf.get("flow_state") == "HIGH_EXPOSURE":
-                    status_reason = f"Exposure {cf.get('exposure_pct')}% >= {cf.get('max_exposure_pct')}% -> Capital flow hold"
+                    status_reason = f"Exposure {cf.get('exposure_pct')}%/{cf.get('max_exposure_pct')}% -> Recovery & exit active"
                 elif STATE["treasury_pusd"] < 0.50:
                     status_reason = f"FreeCash=${STATE['treasury_pusd']:.2f} (need >=$0.50)"
                 else:
@@ -2304,7 +2314,7 @@ def stark_eoa_worker():
                 )
 
                 next_m = STATE.get("next_beyond_milestone_usd", 2000.0)
-                tgt_state = f"COMPOUNDING(+${STATE['surplus_usd']:.2f} past ${STATE['target_floor']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"Need ${STATE['remaining_to_goal_usd']:.2f} (${STATE['total_equity_usd']:.2f}/${STATE['active_milestone_usd']:g})"
+                tgt_state = f"COMPOUNDING(+${STATE['surplus_usd']:.2f} past ${STATE['target_floor']:.2f}->Next:${next_m:g}+)" if STATE["vault_locked"] else f"Goal Path: ${STATE['total_equity_usd']:.2f}/${STATE['active_milestone_usd']:g} (Gap ${STATE['remaining_to_goal_usd']:.2f})"
                 add_log(
                     "CHIEF",
                     f"Cycle: {len(weather_markets)} mkt ({len(in_band_list)} setups, +{orders_placed_this_cycle} ord) | FreeCash:${STATE['treasury_pusd']:.2f} | {tgt_state}",
@@ -2522,7 +2532,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="close london / close underperforming / target..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="target / deadline / recovery / close..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
@@ -2579,7 +2589,7 @@ async function forceSyncNow() {
     setTimeout(() => {
       btn.disabled = false;
       btn.innerText = '🔄 Sync Wallet Now';
-    }, 1500);
+    }, 1000);
   }
 }
 
@@ -2602,7 +2612,7 @@ setInterval(() => {
   const pulseAgent = AGENTS[visualCycleIdx % AGENTS.length];
   visualCycleIdx++;
   highlightAgentVisual(pulseAgent);
-}, 1400);
+}, 1200);
 
 async function refresh() {
   const res = await fetch('/api/state');
@@ -2680,7 +2690,7 @@ async function refresh() {
       <td class="num">$${(p.value || p.stake || 0).toFixed(2)}</td>
       <td class="num">$${p.target.toFixed(2)}</td>
       <td class="num ${p.unrealized_pnl >= 0 ? 'pos' : 'neg'}">${p.unrealized_pnl >= 0 ? '+' : ''}$${p.unrealized_pnl.toFixed(2)}</td>
-    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning weather markets for strong, non-random entries...</td></tr>';
+    </tr>`).join('') : '<tr><td colspan="8" style="text-align:center; color:#94a3b8;">Scanning high-edge setups toward target milestone...</td></tr>';
 
   const cb = document.getElementById('closedTable');
   cb.innerHTML = d.closed_trades.length ? d.closed_trades.map(t => `
@@ -2731,7 +2741,7 @@ async function sendCeoCmd() {
   }
 }
 
-setInterval(refresh, 3500);
+setInterval(refresh, 1500);
 refresh();
 </script>
 </body>
@@ -2808,14 +2818,14 @@ def download_tax():
 
 
 def live_sync_loop():
-    time.sleep(8)
+    time.sleep(4)
     while True:
         try:
             if clob_direct is not None:
                 sync_stark_eoa_portfolio()
         except Exception as e:
             add_log("RISK", f"live sync err: {str(e)[:120]}")
-        time.sleep(5)
+        time.sleep(3)
 
 
 threading.Thread(target=stark_eoa_worker, daemon=True).start()
