@@ -176,6 +176,7 @@ STATE = {
     "clob_mode": "init",
     "health_check": {"ok": False, "errors": ["Initializing..."]},
     "diagnostic_note": "Connecting Stark-EOA desk...",
+    "pending_sell_targets": [],
     "order_alerts": [],
     "live_activity_feed": [],
     "session_orders": [],
@@ -191,7 +192,7 @@ STATE = {
     "ceo_chat": [
         {
             "role": "ceo",
-            "text": "Hey Boss, poori execution aur profit-booking zimmedari Stark AI desk ke paas hai. Same-city overlap guard, high-price stake cap, 50% partial lock + 50% runner + reversal full exit, aur real-time sync active hain."
+            "text": "Hey Boss, Stark-EOA desk 24/7 live hai. Ab chat commands se real SELL execution, deep-loss dead-weight cut, 50% partial profit-book, aur grounded reporting active hain."
         }
     ],
 }
@@ -882,7 +883,7 @@ def call_gemini_brain(system_prompt, contents, max_tokens=360):
     payload = {
         "systemInstruction": {"parts": [{"text": system_prompt}]},
         "contents": contents,
-        "generationConfig": {"temperature": 0.65, "maxOutputTokens": max_tokens},
+        "generationConfig": {"temperature": 0.45, "maxOutputTokens": max_tokens},
     }
     models_to_try = (
         "gemini-3.5-flash-lite",
@@ -1574,14 +1575,22 @@ def send_polymarket_order(asset_id, side_str, price_float, size_float, order_mod
 
 
 def evaluate_chief_exit_decision(pos):
-    """50% partial profit-book on strong gain + 50% runner maximization; Full exit on confirmed reversal."""
+    """50% partial profit-book, 50% runner maximization, reversal full exit, and dead-weight deep-loss cut."""
     tid = pos.get("token_id", "")
     entry_p = float(pos.get("entry_price", 0.0) or 0.0)
     cur_p = float(pos.get("current_price", 0.0) or 0.0)
     raw_sh = float(pos.get("raw_shares") or pos.get("shares") or 0.0)
+    upnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
     mkt_title = str(pos.get("market", ""))
 
-    if not tid or entry_p <= 0 or cur_p <= entry_p or raw_sh < 5.0:
+    if not tid or entry_p <= 0 or raw_sh < 5.0:
+        return "HOLD", 0.0, ""
+
+    # 1. Dead-weight / deep-loss cut rule to free stuck capital when exposure is overloaded
+    if cur_p <= round(entry_p * 0.52, 3) and upnl <= -2.20:
+        return "DEAD_WEIGHT_CUT", raw_sh, f"Dead-weight cut (${entry_p:.2f} -> ${cur_p:.2f}, PnL ${upnl:+.2f}) to free capital"
+
+    if cur_p <= entry_p:
         return "HOLD", 0.0, ""
 
     gain_pct = round(((cur_p - entry_p) / entry_p) * 100.0, 1)
@@ -1601,17 +1610,17 @@ def evaluate_chief_exit_decision(pos):
 
     strong_research_and_momentum = (city_conf >= 0.72 and city_spread <= 2.2 and cur_p >= prev_p)
 
-    # 1. Book ~50% profit on strong gain so capital is safe and remaining 50% rides for max upside
+    # 2. Book ~50% profit on strong gain so capital is safe and remaining 50% rides for max upside
     if tid not in partial_booked_tokens and gain_pct >= 65.0:
         half_sh = float(math.floor(raw_sh * 0.5))
         if half_sh >= 5.0 and (raw_sh - half_sh) >= 5.0:
             return "PARTIAL_EXIT", half_sh, f"Partial 50% profit booked (+{gain_pct:.0f}% @ ${cur_p:.2f}); 50% runner active"
 
-    # 2. If research & momentum are strong, keep holding to maximize exposure/gain
+    # 3. If research & momentum are strong, keep holding to maximize exposure/gain
     if strong_research_and_momentum and cur_p < 0.94:
         return "HOLD", 0.0, ""
 
-    # 3. Full exit when reversal risk is clear or near-max payout ceiling is reached
+    # 4. Full exit when reversal risk is clear or near-max payout ceiling is reached
     if gain_pct >= 25.0 and (drawdown_from_peak >= 0.06 or peak_drop_pct >= 18.0):
         return "FULL_EXIT", raw_sh, f"Reversal from peak ${peak_p:.2f} -> ${cur_p:.2f} (+{gain_pct:.0f}%)"
     if gain_pct >= 35.0 and city_spread >= 2.8 and cur_p < prev_p:
@@ -1622,73 +1631,116 @@ def evaluate_chief_exit_decision(pos):
     return "HOLD", 0.0, ""
 
 
-def agent_autonomous_profit_book():
-    """CHIEF + team monitor open FILLED positions for 50% partial lock, 50% runner gain, and reversal Full exit."""
-    filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
-    if not filled_positions:
-        return 0
+def execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldown=False):
+    tid = pos.get("token_id", "")
+    if not tid:
+        return False
+    if not bypass_cooldown and sell_cooldown_until.get(tid, 0) > time.time():
+        return False
 
+    if clob_direct is None or not STATE.get("live_trading_active"):
+        hc_errs = "; ".join(STATE.get("health_check", {}).get("errors", [])) or "LIVE_TRADING=false"
+        notify_boss_manual_close_needed(f"Exit ready on '{pos['market'][:28]}' ({reason}) lekin live execution paused ({hc_errs})")
+        return False
+
+    cur_p = float(pos.get("current_price", 0.0) or 0.0)
+    entry_p = float(pos.get("entry_price", 0.0) or 0.0)
+    try:
+        best_bid, _, _, _, _ = get_book_info(tid)
+    except Exception:
+        best_bid = cur_p
+
+    if best_bid <= 0.0:
+        add_log("RISK", f"Zero bid on {pos['market'][:24]} — cannot execute SELL without buyer liquidity.")
+        return False
+    if best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT":
+        add_log("RISK", f"Thin/low bid (${best_bid:.2f}) on {pos['market'][:24]} — holding instead of illiquid partial dump.")
+        return False
+
+    sell_px = max(0.01, round(best_bid, 2))
+    est_proceeds = round(sell_shares * sell_px, 2)
+    est_profit = round((sell_px - entry_p) * sell_shares, 2)
+    event_ts = utc_now_str()
+
+    try:
+        with order_lock:
+            add_log(
+                "CHIEF",
+                f"EXECUTING {action}: {pos['market'][:28]} | {reason} | SELL {sell_shares:.0f} sh @ ${sell_px:.2f}",
+            )
+            res = send_polymarket_order(tid, "SELL", sell_px, sell_shares, order_mode="MARKET")
+
+        sell_cooldown_until[tid] = time.time() + 180
+        if action == "PARTIAL_EXIT":
+            partial_booked_tokens.add(tid)
+        else:
+            position_peak_price.pop(tid, None)
+            position_prev_price.pop(tid, None)
+            partial_booked_tokens.discard(tid)
+
+        add_log("FILLS", f"{action} EXECUTED ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} PnL) | {pos['market'][:28]}")
+        push_activity(
+            action,
+            f"SELL {sell_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
+            f"{reason} | {pos['market']} | Resp: {str(res)[:55]}",
+            persistent=True,
+        )
+        return True
+    except Exception as se:
+        sell_cooldown_until[tid] = time.time() + 300
+        err_txt = str(se)[:240]
+        add_log("RISK", f"SELL failed on {pos['market'][:24]}: {err_txt}")
+        notify_boss_manual_close_needed(f"Auto SELL error on '{pos['market'][:26]}': {err_txt[:110]}")
+        return False
+
+
+def process_pending_chat_sells():
+    """Execute explicit SELL requests queued from Boss chat commands immediately."""
+    targets = list(STATE.get("pending_sell_targets", []))
+    if not targets:
+        return 0
+    STATE["pending_sell_targets"] = []
+
+    filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
     exits_done = 0
     for pos in filled_positions:
-        tid = pos.get("token_id", "")
-        if not tid or sell_cooldown_until.get(tid, 0) > time.time():
+        mkt_low = pos.get("market", "").lower()
+        upnl = float(pos.get("unrealized_pnl", 0.0) or 0.0)
+        raw_sh = float(pos.get("raw_shares") or pos.get("shares") or 0.0)
+        if raw_sh < 5.0:
             continue
 
+        matched_target = None
+        for t in targets:
+            if t == "__ALL__":
+                matched_target = "Boss chat command: close all positions"
+                break
+            if t == "__UNDERPERFORMING__" and upnl <= -1.50:
+                matched_target = f"Boss chat command: close underperforming (PnL ${upnl:+.2f})"
+                break
+            if t in mkt_low:
+                matched_target = f"Boss chat command: close '{t}'"
+                break
+
+        if matched_target:
+            if execute_single_position_sell(pos, "CHAT_EXIT", raw_sh, matched_target, bypass_cooldown=True):
+                exits_done += 1
+
+    if exits_done > 0:
+        sync_stark_eoa_portfolio(force_closed=True)
+    return exits_done
+
+
+def agent_autonomous_profit_book():
+    """CHIEF + team monitor open FILLED positions for partial lock, runner gain, reversal exit, and dead-weight cuts."""
+    exits_done = process_pending_chat_sells()
+    filled_positions = [p for p in STATE.get("active_positions", []) if p.get("status_tag") == "FILLED"]
+    for pos in filled_positions:
         action, sell_shares, reason = evaluate_chief_exit_decision(pos)
         if action == "HOLD" or sell_shares < 5.0:
             continue
-
-        if clob_direct is None or not STATE.get("live_trading_active"):
-            hc_errs = "; ".join(STATE.get("health_check", {}).get("errors", [])) or "LIVE_TRADING=false"
-            notify_boss_manual_close_needed(f"Exit ready on '{pos['market'][:28]}' ({reason}) lekin live execution paused ({hc_errs})")
-            continue
-
-        cur_p = float(pos.get("current_price", 0.0) or 0.0)
-        entry_p = float(pos.get("entry_price", 0.0) or 0.0)
-        try:
-            best_bid, _, _, _, _ = get_book_info(tid)
-        except Exception:
-            best_bid = cur_p
-
-        if best_bid <= 0.0 or (best_bid < entry_p * 0.85 and action == "PARTIAL_EXIT"):
-            add_log("RISK", f"Thin/low bid (${best_bid:.2f}) on {pos['market'][:24]} — holding instead of illiquid dump.")
-            continue
-
-        sell_px = max(0.02, round(min(cur_p, best_bid if best_bid > 0 else cur_p), 2))
-        est_proceeds = round(sell_shares * sell_px, 2)
-        est_profit = round((sell_px - entry_p) * sell_shares, 2)
-        event_ts = utc_now_str()
-
-        try:
-            with order_lock:
-                add_log(
-                    "CHIEF",
-                    f"EXIT DECISION ({action}): {pos['market'][:28]} | {reason} | Selling {sell_shares:.0f} sh @ ${sell_px:.2f}",
-                )
-                res = send_polymarket_order(tid, "SELL", sell_px, sell_shares, order_mode="MARKET")
-
-            sell_cooldown_until[tid] = time.time() + 180
-            if action == "PARTIAL_EXIT":
-                partial_booked_tokens.add(tid)
-            else:
-                position_peak_price.pop(tid, None)
-                position_prev_price.pop(tid, None)
-                partial_booked_tokens.discard(tid)
-
+        if execute_single_position_sell(pos, action, sell_shares, reason, bypass_cooldown=False):
             exits_done += 1
-            badge = "PARTIAL 50% EXIT" if action == "PARTIAL_EXIT" else "FULL EXIT"
-            add_log("FILLS", f"{badge} ({event_ts}): Sold {sell_shares:.0f} sh @ ${sell_px:.2f} (~${est_profit:+.2f} profit) | {pos['market'][:28]}")
-            push_activity(
-                badge,
-                f"SELL {sell_shares:.0f} sh @ ${sell_px:.2f} = ${est_proceeds:.2f} (Est PnL ${est_profit:+.2f})",
-                f"{reason} | {pos['market']} | Resp: {str(res)[:55]}",
-                persistent=True,
-            )
-        except Exception as se:
-            sell_cooldown_until[tid] = time.time() + 300
-            err_txt = str(se)[:240]
-            add_log("RISK", f"Auto exit SELL failed on {pos['market'][:24]}: {err_txt}")
-            notify_boss_manual_close_needed(f"Auto SELL error on '{pos['market'][:26]}': {err_txt[:110]}")
 
     if exits_done > 0:
         sync_stark_eoa_portfolio(force_closed=True)
@@ -1701,6 +1753,25 @@ def ask_chief_ceo_brain(user_msg):
     goal_or_deadline_changed = False
     explicit_edge_set = False
     explicit_mode_set = False
+
+    # Parse real SELL / CLOSE commands from Boss chat and queue immediate execution
+    wants_close = any(w in cmd for w in ("close", "exit", "sell", "kat do", "nikalo", "band karo"))
+    if wants_close and not any(w in cmd for w in ("trading band", "pause")):
+        queued_now = []
+        if any(w in cmd for w in ("all", "sab", "saare", "sare")):
+            queued_now.append("__ALL__")
+        elif any(w in cmd for w in ("underperforming", "loss", "red", "losing", "dead", "kharab", "acche nahi")):
+            queued_now.append("__UNDERPERFORMING__")
+        for c_key, aliases in CITY_ALIASES.items():
+            if any(a in cmd for a in aliases):
+                queued_now.append(c_key)
+
+        if queued_now:
+            for item in queued_now:
+                if item not in STATE["pending_sell_targets"]:
+                    STATE["pending_sell_targets"].append(item)
+            action_notes.append(f"Queued real SELL order targets for worker: {queued_now}")
+            add_log("CHIEF", f"Boss chat queued immediate SELL targets: {queued_now}")
 
     dl_note = parse_and_set_deadline(user_msg)
     if dl_note:
@@ -1777,11 +1848,11 @@ def ask_chief_ceo_brain(user_msg):
 
     live_context = {
         "account_label": "Stark-EOA",
-        "accountability_rule": "Stark AI desk (CHIEF + 6 agents) owns autonomous execution, 50% partial profit-book, 50% runner maximization, reversal full-exit, same-city overlap guard, high-price stake cap, and compounding beyond milestones ($200 -> $2000 -> $5000+) without burdening Boss with manual trade management.",
-        "open_ended_compounding": "Milestones ($200, $2000, $5000, and rolling milestones beyond) are stepping stones, never a hard stop or ceiling. Compound surplus when real edge exists; never take random trades or stop scaling just because a milestone is crossed.",
+        "strict_honesty_rule": "ONLY report actions that are actually present in 'actions_executed_just_now', 'pending_sell_targets', 'order_alerts', or 'logs'. NEVER invent or promise an exit/order unless it was actually queued or executed in code.",
         "system_status": STATE["status"],
         "ceo_mode": STATE["ceo_mode"],
         "live_trading_active": STATE["live_trading_active"],
+        "pending_sell_targets": STATE["pending_sell_targets"],
         "risk_rules": {"min_confidence": STATE["min_confidence"], "max_entry_price": STATE["max_entry_price"], "max_same_city_positions": STATE["opportunity_guard"].get("max_same_city_positions", 1)},
         "capital_flow": STATE["capital_flow"],
         "opportunity_guard": STATE["opportunity_guard"],
@@ -1794,15 +1865,9 @@ def ask_chief_ceo_brain(user_msg):
         "target_floor_usd": STATE["target_floor"],
         "active_milestone_usd": STATE["active_milestone_usd"],
         "next_beyond_milestone_usd": STATE["next_beyond_milestone_usd"],
-        "achieved_milestones_usd": STATE["achieved_milestones_usd"],
         "remaining_to_goal_usd": STATE["remaining_to_goal_usd"],
-        "goal_progress_pct": STATE["goal_progress_pct"],
-        "target_archived": STATE["vault_locked"],
-        "surplus_usd": STATE["surplus_usd"],
         "deadline_label": STATE["deadline_label"],
         "deadline_plan": plan,
-        "lessons_learned": STATE["lessons_learned"][:4],
-        "blocked_markets_count": len(STATE["blocked_markets"]),
         "active_positions": STATE["active_positions"],
         "order_alerts": STATE["order_alerts"][:6],
         "closed_trades": STATE["closed_trades"][:5],
@@ -1810,10 +1875,10 @@ def ask_chief_ceo_brain(user_msg):
     }
 
     system_prompt = (
-        "You are CHIEF, the respectful, sharp AI desk lead for Stark-EOA reporting to your Owner (Boss). "
-        "Always address Boss politely with 'Aap', 'Aapne', 'Aapka', 'Aapke' in natural Hinglish, and keep wording clean and professional without coarse slang like 'phat gaye'. "
-        "Reassure Boss that Stark AI takes full responsibility for autonomous execution, partial/full profit-booking, same-city overlap protection, and risk controls. "
-        "When Boss gives a target or deadline and rules are auto-adapted, clearly share what rules were set to work toward the goal while keeping risk guards intact."
+        "You are CHIEF, the factual, grounded AI desk lead for Stark-EOA reporting to Boss. "
+        "Address Boss politely with 'Aap', 'Aapne', 'Aapka' in concise, direct Hinglish—no hype, no false promises. "
+        "STRICT RULE: Only state actions that actually happened in 'actions_executed_just_now' or 'order_alerts'. "
+        "If no SELL was queued or executed, state clearly why (e.g., exposure hold, or tell Boss they can say 'close london' / 'close underperforming' / 'close all' to queue immediate SELL execution)."
     )
 
     history = []
@@ -1828,7 +1893,7 @@ def ask_chief_ceo_brain(user_msg):
             "parts": [{"text": f"LIVE_TELEMETRY:\n{json.dumps(live_context)}\n\nBOSS_MESSAGE: {user_msg}"}],
         }
     )
-    return call_gemini_brain(system_prompt, history, max_tokens=360)
+    return call_gemini_brain(system_prompt, history, max_tokens=320)
 
 
 def agent_scan_weather_markets():
@@ -1982,7 +2047,6 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
     min_order_cost = round(5.0 * yes_price, 2)
     conf_scale = max(0.75, min(1.30, float(ai_conf) / 0.72))
-    # Cap higher-priced entries (> $0.30) to prevent outsized dollar drawdowns
     high_price_cap = 3.50 if yes_price >= 0.30 else 7.50
 
     if STATE["vault_locked"]:
@@ -2003,7 +2067,7 @@ def agent_risk_and_size(yes_price, ai_conf, ev, available_cash_override=None):
 
 def stark_eoa_worker():
     time.sleep(1.5)
-    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Full Stark AI Responsibility + Same-City Guard + High-Price Cap + 50/50 Profit Book)...")
+    add_log("CHIEF", "Stark-EOA desk 24/7 booting (Chat Real SELL Queue + Dead-Weight Cut + Same-City Guard + 50/50 Profit Book)...")
     init_direct_clob()
     health = run_startup_health_check()
     STATE["live_trading_active"] = LIVE_TRADING_ENV and health["ok"]
@@ -2040,13 +2104,13 @@ def stark_eoa_worker():
                 sync_stark_eoa_portfolio()
                 bought_tokens.update(p["token_id"] for p in STATE["active_positions"] if p.get("token_id"))
                 seen_markets.update(str(p.get("market", "")).lower()[:38] for p in STATE["active_positions"] if p.get("market"))
-                seen_cities.update(extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", "")))
+                seen_cities = {extract_city_key(p.get("market", "")) for p in STATE["active_positions"] if extract_city_key(p.get("market", ""))}
 
                 if time.time() - last_weather_sync > 300:
                     agent_update_models_and_metar()
                     last_weather_sync = time.time()
 
-                # Stark AI autonomous 50% partial profit-book, 50% runner, and reversal full exit
+                # Execute chat SELL commands, partial/full profit exits, and dead-weight cuts
                 agent_autonomous_profit_book()
 
                 weather_markets = agent_scan_weather_markets()
@@ -2458,7 +2522,7 @@ DASHBOARD_HTML = """
       <h3>👔 OWNER ↔ CHIEF CEO STRATEGY DESK</h3>
       <div class="chatbox" id="chatbox"></div>
       <div class="chat-input">
-        <input type="text" id="ceoInput" placeholder="target / deadline / edge score / exposure..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
+        <input type="text" id="ceoInput" placeholder="close london / close underperforming / target..." onkeydown="if(event.key==='Enter') sendCeoCmd()" />
         <button id="sendBtn" onclick="sendCeoCmd()">Send</button>
       </div>
     </div>
